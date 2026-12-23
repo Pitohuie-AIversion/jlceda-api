@@ -1,0 +1,1096 @@
+"""Command-line interface (`jlceda`) for catalog, manifest verification, ERC/DRC, and export."""
+
+from __future__ import annotations
+
+import json
+import signal
+import sys
+import tempfile
+import threading
+from pathlib import Path
+from typing import Any
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from jlceda.catalog import get_interface_catalog, verify_manifest
+from jlceda.core.errors import JlcEdaError
+from jlceda.dmt.models import DMT_Board, DMT_ProjectInfo
+from jlceda.dmt.native import convert_project, detect_archive_format
+from jlceda.dmt.project import DMT_Project
+from jlceda.eda import EdaAPI
+from jlceda.lib.registry import LIB_LibrariesList
+from jlceda.live.client import LiveEdaClient
+from jlceda.pcb.dfm_verify import DfmRules, DfmVerifyReport, verify_manufacturing_dir
+from jlceda.pcb.document import PCB_Document
+from jlceda.pcb.drc import DrcReport, PCB_DRC
+from jlceda.pcb.manufacture import PCB_ManufactureData
+from jlceda.sch.document import SCH_Document
+from jlceda.sch.erc import ErcReport, SCH_DRC
+from jlceda.sys.rpc_server import SYS_RpcServer
+
+app = typer.Typer(
+    name="jlceda",
+    help="嘉立创EDA (EasyEDA Pro) Core Design Interfaces CLI",
+    no_args_is_help=True,
+)
+live_app = typer.Typer(
+    name="live",
+    help="Interact with a live EasyEDA Pro desktop session via the RPC bridge.",
+    no_args_is_help=True,
+)
+app.add_typer(live_app, name="live")
+
+
+def _configure_utf8_streams() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            enc = getattr(stream, "encoding", None)
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf) and (not enc or enc.lower() != "utf-8"):
+                reconf(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+
+
+def _console(stderr: bool = False) -> Console:
+    _configure_utf8_streams()
+    return Console(stderr=stderr, force_terminal=False)
+
+
+def _emit_json(payload: Any) -> None:
+    _configure_utf8_streams()
+    typer.echo(json.dumps(payload, ensure_ascii=False, indent=2))
+
+
+def _load_project_bundle(
+    epro_path: Path,
+) -> tuple[DMT_Project, DMT_ProjectInfo, LIB_LibrariesList, list[SCH_Document], list[PCB_Document]]:
+    project = DMT_Project()
+    try:
+        project_info = project.open_project(epro_path)
+        lib_registry = LIB_LibrariesList(include_standard_parts=True)
+        if project_info.libraries:
+            lib_registry.import_library(project_info.libraries, overwrite=True)
+
+        sch_docs: list[SCH_Document] = []
+        for sch in project_info.schematics:
+            for page in sch.pages:
+                if page.document_data:
+                    sch_docs.append(SCH_Document.from_dict(page.document_data))
+                else:
+                    sch_docs.append(
+                        SCH_Document(
+                            doc_uuid=page.uuid,
+                            name=page.name,
+                            sheet_number=page.sheet_number,
+                        )
+                    )
+
+        pcb_docs: list[PCB_Document] = []
+        for brd in project_info.boards:
+            if brd.document_data:
+                pcb_docs.append(PCB_Document.from_dict(brd.document_data))
+            else:
+                pcb_docs.append(PCB_Document(doc_uuid=brd.uuid, name=brd.name))
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    return project, project_info, lib_registry, sch_docs, pcb_docs
+
+
+def _select_board(
+    project: DMT_Project,
+    project_info: DMT_ProjectInfo,
+    pcb_docs: list[PCB_Document],
+    board_selector: str | None,
+) -> tuple[DMT_Board, PCB_Document]:
+    if not project_info.boards:
+        _console(stderr=True).print("[red]Error: No PCB boards found in project.[/red]")
+        raise typer.Exit(code=1)
+
+    if board_selector is None:
+        if len(project_info.boards) == 1:
+            return project_info.boards[0], pcb_docs[0]
+        available = ", ".join(f"{b.name} ({b.uuid})" for b in project_info.boards)
+        _console(stderr=True).print(
+            f"[red]Error: Multiple boards found ({len(project_info.boards)}). "
+            f"Specify --board <uuid_or_name>. Available: {available}[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        selected = project.get_board(board_selector)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    for idx, brd in enumerate(project_info.boards):
+        if brd.uuid == selected.uuid:
+            return selected, pcb_docs[idx]
+
+    _console(stderr=True).print(f"[red]Error: Board not found: {board_selector}[/red]")
+    raise typer.Exit(code=1)
+
+
+@app.command("catalog")
+def cmd_catalog(
+    domain: str | None = typer.Option(
+        None,
+        "--domain",
+        "-d",
+        help="Filter entries by domain (eda, sys, dmt, lib, sch, pcb).",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Output catalog as JSON.",
+    ),
+) -> None:
+    """List declared jlceda core design interfaces."""
+    try:
+        entries = get_interface_catalog(domain=domain)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        _emit_json([entry.model_dump(mode="json") for entry in entries])
+        return
+
+    console = _console()
+    table = Table(title=f"jlceda Interface Catalog ({len(entries)} entries)")
+    table.add_column("Interface ID", style="cyan", no_wrap=True)
+    table.add_column("Domain", style="green")
+    table.add_column("Signature")
+    table.add_column("Summary")
+    for entry in entries:
+        table.add_row(entry.interface_id, entry.domain, entry.signature, entry.summary)
+    console.print(table)
+
+
+@app.command("verify-manifest")
+def cmd_verify_manifest(
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Exit non-zero if any manifest, signature, AST stub, or EdaAPI check fails.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Output verification report as JSON.",
+    ),
+) -> None:
+    """Verify interface catalog bindings, zero AST stubs, and EdaAPI facade attributes."""
+    report = verify_manifest(strict=False)
+    if as_json:
+        _emit_json(report)
+    else:
+        console = _console()
+        status = "[green]PASSED[/green]" if report["ok"] else "[red]FAILED[/red]"
+        console.print(f"Manifest Verification: {status}")
+        console.print(
+            f"Verified entries: {report['verified_entries']}/{report['total_entries']} "
+            f"| Missing: {len(report['missing'])} "
+            f"| Signature mismatches: {len(report['signature_mismatches'])} "
+            f"| AST stubs: {len(report['stubs'])} "
+            f"| Missing EdaAPI attrs: {len(report['missing_eda_attrs'])}"
+        )
+        if not report["ok"]:
+            console.print_json(data=report)
+    if strict and not report["ok"]:
+        raise typer.Exit(code=1)
+
+
+@app.command("inspect")
+def cmd_inspect(
+    epro_path: Path = typer.Argument(
+        ...,
+        help="Path to project archive (.epro, .epro2, .eprj2) or .eprj3 directory.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output project inspection as JSON."),
+) -> None:
+    """Inspect structure, format, sheets, boards, and libraries inside a project archive."""
+    _, project_info, lib_registry, sch_docs, pcb_docs = _load_project_bundle(epro_path)
+    try:
+        detected_format = detect_archive_format(epro_path)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    raw_warnings = project_info.native_metadata.get("warnings")
+    native_warnings_count = len(raw_warnings) if isinstance(raw_warnings, list) else 0
+
+    summary = {
+        "uuid": project_info.uuid,
+        "name": project_info.name,
+        "description": project_info.description,
+        "unit": project_info.unit.value,
+        "version": project_info.version,
+        "format": detected_format.value,
+        "native_warnings_count": native_warnings_count,
+        "folders": [{"uuid": f.uuid, "name": f.name} for f in project_info.folders],
+        "schematics": [
+            {
+                "uuid": sch.uuid,
+                "name": sch.name,
+                "pages": [
+                    {
+                        "uuid": page.uuid,
+                        "name": page.name,
+                        "sheet_number": page.sheet_number,
+                    }
+                    for page in sch.pages
+                ],
+            }
+            for sch in project_info.schematics
+        ],
+        "boards": [
+            {
+                "uuid": brd.uuid,
+                "name": brd.name,
+                "schematic_uuid": brd.schematic_uuid,
+                "copper_layers": pcb_docs[idx].copper_layers,
+                "primitives": len(pcb_docs[idx].list_primitives()),
+                "nets": len(pcb_docs[idx].list_nets()),
+            }
+            for idx, brd in enumerate(project_info.boards)
+        ],
+        "schematic_page_count": len(sch_docs),
+        "board_count": len(pcb_docs),
+        "library_devices": len(lib_registry.search(limit=10000)),
+    }
+    if as_json:
+        _emit_json(summary)
+        return
+
+    console = _console()
+    console.print(f"[bold]Project:[/bold] {summary['name']} ({summary['uuid']})")
+    console.print(
+        f"Format: {summary['format']} | Native warnings: {summary['native_warnings_count']} | "
+        f"Unit: {summary['unit']} | Version: {summary['version']} | "
+        f"Schematics: {len(summary['schematics'])} ({summary['schematic_page_count']} pages) | "
+        f"Boards: {summary['board_count']} | Devices: {summary['library_devices']}"
+    )
+    for brd in summary["boards"]:
+        console.print(
+            f"  - Board {brd['name']} ({brd['uuid']}): "
+            f"{brd['copper_layers']} layers, {brd['primitives']} primitives, {brd['nets']} nets"
+        )
+
+
+@app.command("convert")
+def cmd_convert(
+    src: Path = typer.Argument(
+        ...,
+        help="Source project archive (.epro, .epro2, .eprj2) or .eprj3 directory.",
+    ),
+    dst: Path = typer.Argument(
+        ...,
+        help="Destination archive path (.epro or .epro2).",
+    ),
+    target_format: str = typer.Option(
+        "auto",
+        "--format",
+        "-f",
+        help="Target format: auto, jlceda, epro (native V2), or epro2 (native V3).",
+    ),
+    overwrite: bool = typer.Option(
+        True,
+        "--overwrite/--no-overwrite",
+        help="Overwrite destination file if it already exists.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Output conversion summary as JSON.",
+    ),
+) -> None:
+    """Convert a project between jlceda .epro and EasyEDA Pro native formats (.epro, .epro2, .eprj2, .eprj3)."""
+    clean_format = target_format.strip().lower()
+    if clean_format not in ("auto", "jlceda", "epro", "epro2"):
+        _console(stderr=True).print(
+            f"[red]Error: --format must be one of auto, jlceda, epro, epro2; got {target_format!r}[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        result = convert_project(
+            src,
+            dst,
+            target_format=None if clean_format == "auto" else clean_format,
+            overwrite=overwrite,
+        )
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        _emit_json(result)
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Converted {result['project_name']}[/green]: "
+        f"{result['source_format']} -> {result['target_format']} ({result['dst']})"
+    )
+    console.print(
+        f"  Schematics: {result['schematics']} ({result['sheets']} sheets) | "
+        f"Boards: {result['boards']} | Devices: {result['devices']} | "
+        f"Warnings: {result['warning_count']}"
+    )
+
+
+@app.command("erc")
+def cmd_erc(
+    epro_path: Path = typer.Argument(..., help="Path to .epro project archive."),
+    as_json: bool = typer.Option(False, "--json", help="Output ERC report as JSON."),
+) -> None:
+    """Run Electrical Rule Check (ERC001-ERC008) across all schematic pages in an .epro project."""
+    _, _, lib_registry, sch_docs, _ = _load_project_bundle(epro_path)
+    if not sch_docs:
+        _console(stderr=True).print("[red]Error: No schematic pages found in project.[/red]")
+        raise typer.Exit(code=1)
+
+    report: ErcReport = SCH_DRC().check(
+        sch_docs,
+        lib_registry=lib_registry,
+        raise_on_error=False,
+    )
+    if as_json:
+        _emit_json(report.model_dump(mode="json"))
+    else:
+        console = _console()
+        status = "[green]PASSED[/green]" if report.passed else "[red]FAILED[/red]"
+        console.print(
+            f"ERC {status}: {report.error_count} error(s), {report.warning_count} warning(s)"
+        )
+        for v in report.violations:
+            console.print(f"  [{v.severity.value}] {v.rule_id} ({v.sheet_name}): {v.message}")
+
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("drc")
+def cmd_drc(
+    epro_path: Path = typer.Argument(..., help="Path to .epro project archive."),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name (defaults to the single board if exactly one exists).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output DRC report as JSON."),
+) -> None:
+    """Run Design Rule Check (DRC001-DRC009) on a PCB board in an .epro project."""
+    project, project_info, _, _, pcb_docs = _load_project_bundle(epro_path)
+    selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+
+    report: DrcReport = PCB_DRC().check(pcb_doc, raise_on_error=False)
+    if as_json:
+        payload = report.model_dump(mode="json")
+        payload["board_uuid"] = selected_meta.uuid
+        payload["board_name"] = selected_meta.name
+        _emit_json(payload)
+    else:
+        console = _console()
+        status = "[green]PASSED[/green]" if report.passed else "[red]FAILED[/red]"
+        console.print(
+            f"DRC [{selected_meta.name}] {status}: "
+            f"{report.error_count} error(s), {report.warning_count} warning(s)"
+        )
+        for v in report.violations:
+            console.print(f"  [{v.severity.value}] {v.rule_id}: {v.message}")
+
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("validate")
+def cmd_validate(
+    epro_path: Path = typer.Argument(..., help="Path to .epro project archive."),
+    as_json: bool = typer.Option(False, "--json", help="Output full validation report as JSON."),
+) -> None:
+    """Validate project schema, run ERC across all schematics, and run DRC across all boards."""
+    _, project_info, lib_registry, sch_docs, pcb_docs = _load_project_bundle(epro_path)
+
+    erc_report: ErcReport | None = None
+    if sch_docs:
+        erc_report = SCH_DRC().check(
+            sch_docs,
+            lib_registry=lib_registry,
+            raise_on_error=False,
+        )
+
+    drc_reports: list[dict[str, Any]] = []
+    drc_all_passed = True
+    for brd_meta, pcb_doc in zip(project_info.boards, pcb_docs):
+        rep = PCB_DRC().check(pcb_doc, raise_on_error=False)
+        if not rep.passed:
+            drc_all_passed = False
+        drc_reports.append(
+            {
+                "board_uuid": brd_meta.uuid,
+                "board_name": brd_meta.name,
+                "report": rep.model_dump(mode="json"),
+            }
+        )
+
+    erc_passed = True if erc_report is None else erc_report.passed
+    overall_passed = erc_passed and drc_all_passed
+    result = {
+        "passed": overall_passed,
+        "project_uuid": project_info.uuid,
+        "project_name": project_info.name,
+        "schematic_pages": len(sch_docs),
+        "boards": len(pcb_docs),
+        "erc": erc_report.model_dump(mode="json") if erc_report is not None else None,
+        "drc": drc_reports,
+    }
+
+    if as_json:
+        _emit_json(result)
+    else:
+        console = _console()
+        status = "[green]PASSED[/green]" if overall_passed else "[red]FAILED[/red]"
+        console.print(f"Project Validation [{project_info.name}]: {status}")
+        if erc_report is not None:
+            console.print(
+                f"  ERC: {'PASSED' if erc_report.passed else 'FAILED'} "
+                f"({erc_report.error_count} errors, {erc_report.warning_count} warnings)"
+            )
+        for item in drc_reports:
+            rep_d = item["report"]
+            console.print(
+                f"  DRC [{item['board_name']}]: {'PASSED' if rep_d['passed'] else 'FAILED'} "
+                f"({rep_d['error_count']} errors, {rep_d['warning_count']} warnings)"
+            )
+
+    if not overall_passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("export-mfg")
+def cmd_export_mfg(
+    epro_path: Path = typer.Argument(..., help="Path to .epro project archive."),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="Output directory for Gerber, Excellon drill, BOM, CPL, and netlist report.",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name (defaults to the single board if exactly one exists).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output exported file paths as JSON."),
+) -> None:
+    """Export PCB manufacturing outputs (Gerber RS-274X, Excellon, BOM, CPL, netlist) from .epro."""
+    project, project_info, _, _, pcb_docs = _load_project_bundle(epro_path)
+    selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+
+    try:
+        exported = PCB_ManufactureData().export_all(pcb_doc, out)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    serialized = {name: str(path) for name, path in exported.items()}
+    if as_json:
+        _emit_json(
+            {
+                "board_uuid": selected_meta.uuid,
+                "board_name": selected_meta.name,
+                "output_dir": str(Path(out).resolve()),
+                "files": serialized,
+            }
+        )
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Exported {len(serialized)} manufacturing files for board {selected_meta.name}[/green] -> {Path(out).resolve()}"
+    )
+    for key, path_str in sorted(serialized.items()):
+        console.print(f"  - {key}: {path_str}")
+
+
+@app.command("verify-mfg")
+def cmd_verify_mfg(
+    target: Path = typer.Argument(
+        ...,
+        help="Manufacturing output directory OR project archive (.epro, .epro2, .eprj2, .eprj3).",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name when target is a project archive (defaults to single board).",
+    ),
+    min_aperture: float = typer.Option(
+        0.08,
+        "--min-aperture",
+        help="Minimum allowed Gerber aperture size in mm (DFM004).",
+    ),
+    min_drill: float = typer.Option(
+        0.15,
+        "--min-drill",
+        help="Minimum allowed Excellon drill diameter in mm (DFM005).",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Output DFM verification report as JSON.",
+    ),
+) -> None:
+    """Verify PCB manufacturing outputs (Gerber RS-274X, Excellon, BOM, CPL) against DFM rules."""
+    if not target.exists():
+        _console(stderr=True).print(f"[red]Error: Target path does not exist: {target}[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        rules = DfmRules(min_aperture_mm=min_aperture, min_drill_mm=min_drill)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    is_project = target.is_file() or (
+        target.is_dir()
+        and (target.suffix.lower() == ".eprj3" or (target / "project.json").is_file())
+    )
+
+    selected_board_name: str | None = None
+    try:
+        if is_project:
+            project, project_info, _, _, pcb_docs = _load_project_bundle(target)
+            selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+            selected_board_name = selected_meta.name
+            with tempfile.TemporaryDirectory(prefix="jlceda_verify_mfg_") as tmp_dir:
+                PCB_ManufactureData().export_all(pcb_doc, tmp_dir)
+                report: DfmVerifyReport = verify_manufacturing_dir(tmp_dir, rules=rules)
+            report = report.model_copy(update={"target": str(target.resolve())})
+        else:
+            report = verify_manufacturing_dir(target, rules=rules)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        _emit_json(report.model_dump(mode="json"))
+    else:
+        console = _console()
+        status = "[green]PASSED[/green]" if report.passed else "[red]FAILED[/red]"
+        label = f" [{selected_board_name}]" if selected_board_name else ""
+        error_count = sum(1 for iss in report.issues if iss.severity == "ERROR")
+        warn_count = sum(1 for iss in report.issues if iss.severity == "WARNING")
+        console.print(
+            f"DFM Verification{label} {status}: "
+            f"{len(report.gerber_files)} Gerber(s), {len(report.drill_files)} drill file(s), "
+            f"{report.bom_rows} BOM row(s), {report.cpl_rows} CPL row(s) | "
+            f"{error_count} error(s), {warn_count} warning(s)"
+        )
+        for iss in report.issues:
+            file_tag = f" ({iss.file})" if iss.file else ""
+            console.print(f"  [{iss.severity}] {iss.code}{file_tag}: {iss.message}")
+
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@live_app.command("ping")
+def cmd_live_ping(
+    url: str = typer.Option(
+        "http://127.0.0.1:8765",
+        "--url",
+        help="Base URL of the EasyEDA Pro RPC bridge server.",
+    ),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        help="Optional Bearer token for bridge authentication.",
+    ),
+    timeout: float = typer.Option(
+        5.0,
+        "--timeout",
+        help="Bridge request timeout in seconds.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output ping and health result as JSON."),
+) -> None:
+    """Ping a live EasyEDA Pro desktop extension via the RPC bridge."""
+    try:
+        with LiveEdaClient(base_url=url, token=token, timeout=timeout) as client:
+            health_status = client.health()
+            ping_res = client.ping()
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    payload = {
+        "ping": ping_res.model_dump(mode="json"),
+        "health": health_status.model_dump(mode="json"),
+    }
+    if as_json:
+        _emit_json(payload)
+    else:
+        console = _console()
+        status = "[green]CONNECTED[/green]" if ping_res.ok else "[red]FAILED[/red]"
+        console.print(
+            f"Live EasyEDA Pro {status}: client={ping_res.client} "
+            f"| has_eda={ping_res.has_eda} | canvas_connected={health_status.canvas_connected}"
+        )
+    if not ping_res.ok:
+        raise typer.Exit(code=1)
+
+
+@live_app.command("sync")
+def cmd_live_sync(
+    epro_path: Path = typer.Argument(..., help="Path to local .epro project archive."),
+    url: str = typer.Option(
+        "http://127.0.0.1:8765",
+        "--url",
+        help="Base URL of the EasyEDA Pro RPC bridge server.",
+    ),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        help="Optional Bearer token for bridge authentication.",
+    ),
+    timeout: float = typer.Option(
+        30.0,
+        "--timeout",
+        help="Bridge command timeout in seconds.",
+    ),
+    mode: str = typer.Option(
+        "replace",
+        "--mode",
+        "-m",
+        help="Sync mode: 'replace' or 'upsert'.",
+    ),
+    schematic: bool = typer.Option(
+        True,
+        "--schematic/--no-schematic",
+        help="Sync schematic pages.",
+    ),
+    pcb: bool = typer.Option(
+        True,
+        "--pcb/--no-pcb",
+        help="Sync PCB boards.",
+    ),
+    create_missing: bool = typer.Option(
+        False,
+        "--create-missing",
+        help="Create missing schematic/PCB documents in the live project.",
+    ),
+    save: bool = typer.Option(
+        False,
+        "--save",
+        help="Save synced documents in the live EasyEDA Pro session.",
+    ),
+    resolve_library: bool = typer.Option(
+        True,
+        "--resolve-library/--no-resolve-library",
+        help="Resolve components via live EasyEDA Pro library before fallback rendering.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output LiveSyncResult as JSON."),
+) -> None:
+    """Sync a local .epro project onto the currently open EasyEDA Pro desktop canvas."""
+    clean_mode = mode.strip().lower()
+    if clean_mode not in ("replace", "upsert"):
+        _console(stderr=True).print(
+            f"[red]Error: --mode must be 'replace' or 'upsert', got {mode!r}[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        with LiveEdaClient(base_url=url, token=token, timeout=timeout) as client:
+            result = client.sync_project(
+                epro_path,
+                mode=clean_mode,  # type: ignore[arg-type]
+                sync_schematic=schematic,
+                sync_pcb=pcb,
+                create_missing_documents=create_missing,
+                save_after_sync=save,
+                resolve_library=resolve_library,
+            )
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        _emit_json(result.model_dump(mode="json"))
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Synced project {result.project_name}[/green] (mode={result.mode}): "
+        f"{result.schematic_pages_synced} schematic page(s), {result.boards_synced} board(s) "
+        f"in {result.elapsed_ms:.1f} ms"
+    )
+    if result.fallback_components:
+        console.print(f"  Fallback components: {', '.join(result.fallback_components)}")
+    for warn in result.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {warn}")
+
+
+@live_app.command("drc")
+def cmd_live_drc(
+    domain: str = typer.Option(
+        "pcb",
+        "--domain",
+        "-d",
+        help="Rule check domain: 'pcb', 'sch', or 'all'.",
+    ),
+    url: str = typer.Option(
+        "http://127.0.0.1:8765",
+        "--url",
+        help="Base URL of the EasyEDA Pro RPC bridge server.",
+    ),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        help="Optional Bearer token for bridge authentication.",
+    ),
+    timeout: float = typer.Option(
+        30.0,
+        "--timeout",
+        help="Bridge command timeout in seconds.",
+    ),
+    strict: bool = typer.Option(
+        False,
+        "--strict",
+        help="Exit non-zero if warnings are present in addition to errors.",
+    ),
+    show_ui: bool = typer.Option(
+        False,
+        "--show-ui",
+        help="Display the DRC/ERC panel in the EasyEDA Pro UI.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output DRC/ERC report(s) as JSON."),
+) -> None:
+    """Run live ERC/DRC on the active EasyEDA Pro document(s)."""
+    clean_domain = domain.strip().lower()
+    if clean_domain not in ("pcb", "sch", "all"):
+        _console(stderr=True).print(
+            f"[red]Error: --domain must be 'pcb', 'sch', or 'all', got {domain!r}[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    reports: list[Any] = []
+    try:
+        with LiveEdaClient(base_url=url, token=token, timeout=timeout) as client:
+            if clean_domain in ("sch", "all"):
+                reports.append(client.sch.check_drc(strict=True, show_ui=show_ui))
+            if clean_domain in ("pcb", "all"):
+                reports.append(client.pcb.check_drc(strict=True, show_ui=show_ui))
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    all_ok = all(r.strict_passed if strict else r.passed for r in reports)
+    if as_json:
+        if len(reports) == 1:
+            _emit_json(reports[0].model_dump(mode="json"))
+        else:
+            _emit_json({"passed": all_ok, "reports": [r.model_dump(mode="json") for r in reports]})
+    else:
+        console = _console()
+        for rep in reports:
+            ok = rep.strict_passed if strict else rep.passed
+            status = "[green]PASSED[/green]" if ok else "[red]FAILED[/red]"
+            console.print(
+                f"Live {rep.domain.upper()} DRC {status}: "
+                f"{rep.error_count} error(s), {rep.warning_count} warning(s)"
+            )
+            for v in rep.violations:
+                console.print(f"  [{v.severity}] {v.rule}: {v.message}")
+
+    if not all_ok:
+        raise typer.Exit(code=1)
+
+
+@live_app.command("export")
+def cmd_live_export(
+    kind: str = typer.Argument(
+        ...,
+        help=(
+            "Artifact kind: gerber, bom, cpl, pdf, ipc, dxf, step, "
+            "sch-bom, sch-netlist, sch-png, sch-svg, sch-pdf."
+        ),
+    ),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="Destination file path for the exported artifact.",
+    ),
+    url: str = typer.Option(
+        "http://127.0.0.1:8765",
+        "--url",
+        help="Base URL of the EasyEDA Pro RPC bridge server.",
+    ),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        help="Optional Bearer token for bridge authentication.",
+    ),
+    timeout: float = typer.Option(
+        60.0,
+        "--timeout",
+        help="Bridge export timeout in seconds.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output export metadata as JSON."),
+) -> None:
+    """Export fabrication, CAD, or documentation files from the live EasyEDA Pro canvas."""
+    clean_kind = kind.strip().lower()
+    try:
+        with LiveEdaClient(base_url=url, token=token, timeout=timeout) as client:
+            if clean_kind == "gerber":
+                exported = client.pcb.export_gerber(out)
+            elif clean_kind == "bom":
+                exported = client.pcb.export_bom(out)
+            elif clean_kind == "cpl":
+                exported = client.pcb.export_pick_and_place(out)
+            elif clean_kind == "pdf":
+                exported = client.pcb.export_pdf(out)
+            elif clean_kind == "ipc":
+                exported = client.pcb.export_ipc_netlist(out)
+            elif clean_kind == "dxf":
+                exported = client.pcb.export_dxf(out)
+            elif clean_kind == "step":
+                exported = client.pcb.export_step(out)
+            elif clean_kind == "sch-bom":
+                exported = client.sch.export_bom(out)
+            elif clean_kind == "sch-netlist":
+                exported = client.sch.export_netlist(out)
+            elif clean_kind == "sch-png":
+                exported = client.sch.export_png(out)
+            elif clean_kind == "sch-svg":
+                exported = client.sch.export_svg(out)
+            elif clean_kind == "sch-pdf":
+                exported = client.sch.export_pdf(out)
+            else:
+                _console(stderr=True).print(
+                    f"[red]Error: Unsupported export kind {kind!r}[/red]"
+                )
+                raise typer.Exit(code=1)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        _emit_json(
+            {
+                "name": exported.name,
+                "mime_type": exported.mime_type,
+                "size": exported.size,
+                "saved_path": exported.saved_path,
+            }
+        )
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Exported {exported.name}[/green] ({exported.size} bytes, {exported.mime_type}) -> {exported.saved_path}"
+    )
+
+
+def run_serve_loop(
+    server: SYS_RpcServer,
+    *,
+    stop_event: threading.Event | None = None,
+    poll_interval: float = 0.2,
+) -> None:
+    """Block until interrupted or `stop_event` is set, then stop `server` cleanly."""
+    event = stop_event if stop_event is not None else threading.Event()
+    wait_timeout = max(0.01, float(poll_interval))
+    previous_handlers: dict[int, Any] = {}
+
+    if threading.current_thread() is threading.main_thread():
+        signals_to_hook: list[int] = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):
+            signals_to_hook.append(int(getattr(signal, "SIGBREAK")))
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            event.set()
+
+        for sig in signals_to_hook:
+            try:
+                previous_handlers[sig] = signal.signal(sig, _handle_signal)
+            except (ValueError, OSError):
+                continue
+
+    try:
+        while not event.is_set():
+            event.wait(timeout=wait_timeout)
+    except KeyboardInterrupt:
+        event.set()
+    finally:
+        for sig, prev in previous_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                continue
+        server.stop()
+
+
+@app.command("serve")
+def cmd_serve(
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        "-H",
+        help="Bind host address (loopback only unless --allow-remote is set).",
+    ),
+    port: int = typer.Option(
+        8765,
+        "--port",
+        "-p",
+        min=0,
+        max=65535,
+        help="TCP port to listen on (0..65535; 0 assigns an ephemeral port).",
+    ),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        "-t",
+        envvar="JLCEDA_BRIDGE_TOKEN",
+        help="Optional Bearer token for authenticating /rpc and /canvas/* requests.",
+    ),
+    allow_remote: bool = typer.Option(
+        False,
+        "--allow-remote",
+        help="Allow binding to non-loopback host addresses.",
+    ),
+    workspace: Path | None = typer.Option(
+        None,
+        "--workspace",
+        "-w",
+        help="Optional workspace root directory for the dedicated EdaAPI session.",
+    ),
+    project: Path | None = typer.Option(
+        None,
+        "--project",
+        "-P",
+        help="Optional .epro project archive to preload on startup.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit newline-delimited JSON lifecycle events (listening / stopped).",
+    ),
+) -> None:
+    """Start and host the local HTTP JSON-RPC 2.0 bridge server (`SYS_RpcServer`)."""
+    effective_token: str | None = None
+    if token is not None:
+        stripped = token.strip()
+        if not stripped:
+            _console(stderr=True).print(
+                "[red]Error: --token must not be empty or whitespace-only.[/red]"
+            )
+            raise typer.Exit(code=1)
+        effective_token = stripped
+
+    server: SYS_RpcServer | None = None
+    try:
+        api = EdaAPI(workspace_root=workspace)
+        if project is not None:
+            api.load_project(project)
+        server = SYS_RpcServer(
+            api.sys_Bridge,
+            host=host,
+            port=port,
+            token=effective_token,
+            allow_remote=allow_remote,
+        )
+        server.start()
+        bound_port = server.port
+        bound_url = server.url
+        methods = api.sys_Bridge.list_methods()
+    except JlcEdaError as exc:
+        if server is not None:
+            server.stop()
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        if server is not None:
+            server.stop()
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    _configure_utf8_streams()
+    try:
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "event": "listening",
+                        "url": bound_url,
+                        "host": host,
+                        "port": bound_port,
+                        "auth_enabled": effective_token is not None,
+                        "methods": methods,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+        else:
+            auth_label = "enabled (Bearer)" if effective_token is not None else "disabled"
+            console = _console()
+            console.print(f"[green]jlceda RPC bridge listening[/green] at {bound_url}")
+            console.print(f"  Health:  {bound_url}/health")
+            console.print(f"  RPC:     {bound_url}/rpc")
+            console.print(f"  Auth:    {auth_label}")
+            console.print(f"  Methods: {len(methods)}")
+            if project is not None:
+                console.print(f"  Project: {project}")
+            console.print("Press Ctrl+C to stop.")
+            sys.stdout.flush()
+
+        run_serve_loop(server)
+    except BaseException:
+        server.stop()
+        raise
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "event": "stopped",
+                    "url": bound_url,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+    else:
+        _console().print(f"jlceda RPC bridge stopped ({bound_url}).")
+        sys.stdout.flush()
+
+
+if __name__ == "__main__":
+    app()

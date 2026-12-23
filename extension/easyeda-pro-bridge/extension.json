@@ -1,0 +1,79 @@
+{
+  "name": "jlceda-python-bridge",
+  "uuid": "7f3c9d1a4b2e4c80a5e61d9b8c7e2a10",
+  "displayName": "jlceda Python RPC Bridge",
+  "description": "Connects EasyEDA Pro desktop client to the local jlceda Python JSON-RPC 2.0 server with bidirectional canvas control.",
+  "version": "0.1.3",
+  "publisher": "jlceda",
+  "engines": {
+    "eda": ">=2.2.0"
+  },
+  "license": "MIT",
+  "categories": "Other",
+  "keywords": ["jlceda", "bridge", "json-rpc", "automation", "canvas"],
+  "activationEvents": {},
+  "entry": "./dist/index",
+  "dependentExtensions": {},
+  "headerMenus": {
+    "home": [
+      {
+        "id": "jlceda-bridge-home",
+        "title": "jlceda Bridge",
+        "menuItems": [
+          { "id": "jlceda-home-ping", "title": "Check Local RPC Server", "registerFn": "pingBridge" },
+          { "id": "jlceda-home-status", "title": "Bridge Connection Status", "registerFn": "showBridgeStatus" },
+          { "id": "jlceda-home-reconnect", "title": "Reconnect Bridge Now", "registerFn": "reconnectBridge" },
+          { "id": "jlceda-home-token", "title": "Configure Bridge Token", "registerFn": "configureToken" },
+          { "id": "jlceda-home-url", "title": "Configure Bridge URL", "registerFn": "configureBridgeUrl" },
+          { "id": "jlceda-home-sync-start", "title": "Start Reverse Canvas Sync", "registerFn": "startReverseSync" },
+          { "id": "jlceda-home-sync-stop", "title": "Stop Reverse Canvas Sync", "registerFn": "stopReverseSync" },
+          { "id": "jlceda-home-verify", "title": "Verify Manifest via Python", "registerFn": "runRemoteManifestCheck" },
+          { "id": "jlceda-home-inspect", "title": "Inspect Active Project & Document", "registerFn": "inspectActiveContext" },
+          { "id": "jlceda-home-lib-search", "title": "Search jlceda Component Library", "registerFn": "searchComponentLibrary" },
+          { "id": "jlceda-home-rule-check", "title": "Run Active Canvas DRC / ERC", "registerFn": "runLiveRuleCheck" },
+          { "id": "jlceda-home-catalog", "title": "Show Python Interface Catalog", "registerFn": "showPythonCatalogSummary" }
+        ]
+      }
+    ],
+    "sch": [
+      {
+        "id": "jlceda-bridge-sch",
+        "title": "jlceda Bridge",
+        "menuItems": [
+          { "id": "jlceda-sch-ping", "title": "Check Local RPC Server", "registerFn": "pingBridge" },
+          { "id": "jlceda-sch-status", "title": "Bridge Connection Status", "registerFn": "showBridgeStatus" },
+          { "id": "jlceda-sch-reconnect", "title": "Reconnect Bridge Now", "registerFn": "reconnectBridge" },
+          { "id": "jlceda-sch-token", "title": "Configure Bridge Token", "registerFn": "configureToken" },
+          { "id": "jlceda-sch-url", "title": "Configure Bridge URL", "registerFn": "configureBridgeUrl" },
+          { "id": "jlceda-sch-sync-start", "title": "Start Reverse Canvas Sync", "registerFn": "startReverseSync" },
+          { "id": "jlceda-sch-sync-stop", "title": "Stop Reverse Canvas Sync", "registerFn": "stopReverseSync" },
+          { "id": "jlceda-sch-verify", "title": "Verify Manifest via Python", "registerFn": "runRemoteManifestCheck" },
+          { "id": "jlceda-sch-inspect", "title": "Inspect Active Project & Document", "registerFn": "inspectActiveContext" },
+          { "id": "jlceda-sch-lib-search", "title": "Search jlceda Component Library", "registerFn": "searchComponentLibrary" },
+          { "id": "jlceda-sch-rule-check", "title": "Run Active Canvas DRC / ERC", "registerFn": "runLiveRuleCheck" },
+          { "id": "jlceda-sch-catalog", "title": "Show Python Interface Catalog", "registerFn": "showPythonCatalogSummary" }
+        ]
+      }
+    ],
+    "pcb": [
+      {
+        "id": "jlceda-bridge-pcb",
+        "title": "jlceda Bridge",
+        "menuItems": [
+          { "id": "jlceda-pcb-ping", "title": "Check Local RPC Server", "registerFn": "pingBridge" },
+          { "id": "jlceda-pcb-status", "title": "Bridge Connection Status", "registerFn": "showBridgeStatus" },
+          { "id": "jlceda-pcb-reconnect", "title": "Reconnect Bridge Now", "registerFn": "reconnectBridge" },
+          { "id": "jlceda-pcb-token", "title": "Configure Bridge Token", "registerFn": "configureToken" },
+          { "id": "jlceda-pcb-url", "title": "Configure Bridge URL", "registerFn": "configureBridgeUrl" },
+          { "id": "jlceda-pcb-sync-start", "title": "Start Reverse Canvas Sync", "registerFn": "startReverseSync" },
+          { "id": "jlceda-pcb-sync-stop", "title": "Stop Reverse Canvas Sync", "registerFn": "stopReverseSync" },
+          { "id": "jlceda-pcb-verify", "title": "Verify Manifest via Python", "registerFn": "runRemoteManifestCheck" },
+          { "id": "jlceda-pcb-inspect", "title": "Inspect Active Project & Document", "registerFn": "inspectActiveContext" },
+          { "id": "jlceda-pcb-lib-search", "title": "Search jlceda Component Library", "registerFn": "searchComponentLibrary" },
+          { "id": "jlceda-pcb-rule-check", "title": "Run Active Canvas DRC / ERC", "registerFn": "runLiveRuleCheck" },
+          { "id": "jlceda-pcb-catalog", "title": "Show Python Interface Catalog", "registerFn": "showPythonCatalogSummary" }
+        ]
+      }
+    ]
+  }
+}

@@ -1,11 +1,60 @@
-"""PCB domain: stackup layers, primitives, board document, ECO sync, DRC, and manufacturing."""
+"""PCB domain: stackup layers, primitives, board document, ECO sync, DRC, autoroute, tuning, panelize, STEP, pour clipping, fonts, and DFM."""
 
+from jlceda.pcb import autoroute, dfm_verify, length_tuning, panelize, pour_engine, step_export, vector_font
+from jlceda.pcb.autoroute import (
+    AutoPlaceConfig,
+    AutoPlaceReport,
+    AutoRouteConfig,
+    AutoRouteReport,
+    auto_place_components,
+    auto_route_board,
+)
 from jlceda.pcb.controls import PCB_SelectControl
+from jlceda.pcb.dfm_verify import (
+    DfmIssue,
+    DfmRules,
+    DfmVerifyReport,
+    ExcellonParseSummary,
+    GerberParseSummary,
+    parse_excellon,
+    parse_gerber,
+    verify_manufacturing_dir,
+)
 from jlceda.pcb.document import PCB_Document
 from jlceda.pcb.drc import DrcReport, DrcRules, DrcSeverity, DrcViolation, PCB_DRC
 from jlceda.pcb.layers import PCB_Layer, PCB_LayerDef, PCB_LayerId
+from jlceda.pcb.length_tuning import (
+    DiffPairResult,
+    DiffPairSpec,
+    LengthCheckReport,
+    LengthMatchGroup,
+    LengthTuningViolation,
+    MeanderConfig,
+    NetLengthResult,
+    TuneResult,
+    check_diff_pairs,
+    check_matched_lengths,
+    estimate_diff_impedance,
+    measure_net_length,
+    tune_net_length,
+)
 from jlceda.pcb.manufacture import PCB_ManufactureData
 from jlceda.pcb.net import PCB_Net
+from jlceda.pcb.panelize import (
+    PanelConfig,
+    PanelReport,
+    PanelSeparationMode,
+    panelize_board,
+)
+from jlceda.pcb.pour_engine import (
+    CopperFace,
+    PourClipResult,
+    ThermalSpoke,
+    clip_pour,
+    expand_primitive_to_polygon,
+    polygon_difference,
+    polygon_intersection,
+)
 from jlceda.pcb.primitives import (
     PCB_PrimitiveArc,
     PCB_PrimitiveComponent,
@@ -17,12 +66,49 @@ from jlceda.pcb.primitives import (
     PCB_PrimitiveText,
     PCB_PrimitiveVia,
 )
+from jlceda.pcb.step_export import (
+    StepExportOptions,
+    StepExportReport,
+    StepValidationReport,
+    export_board_step,
+    validate_step_text,
+)
+from jlceda.pcb.vector_font import (
+    ASCII_STROKE_GLYPHS,
+    CJK_STROKE_GLYPHS,
+    FALLBACK_GLYPH,
+    TrueTypeFontReader,
+    discover_cjk_font_path,
+    has_system_cjk_font,
+    render_text_polylines,
+    text_metrics,
+)
 
 __all__ = [
+    "ASCII_STROKE_GLYPHS",
+    "AutoPlaceConfig",
+    "AutoPlaceReport",
+    "AutoRouteConfig",
+    "AutoRouteReport",
+    "CJK_STROKE_GLYPHS",
+    "CopperFace",
+    "DfmIssue",
+    "DfmRules",
+    "DfmVerifyReport",
+    "DiffPairResult",
+    "DiffPairSpec",
     "DrcReport",
     "DrcRules",
     "DrcSeverity",
     "DrcViolation",
+    "ExcellonParseSummary",
+    "FALLBACK_GLYPH",
+    "GerberParseSummary",
+    "LengthCheckReport",
+    "LengthMatchGroup",
+    "LengthTuningViolation",
+    "MeanderConfig",
+    "NetLengthResult",
     "PCB_DRC",
     "PCB_Document",
     "PCB_Layer",
@@ -40,4 +126,42 @@ __all__ = [
     "PCB_PrimitiveText",
     "PCB_PrimitiveVia",
     "PCB_SelectControl",
+    "PanelConfig",
+    "PanelReport",
+    "PanelSeparationMode",
+    "PourClipResult",
+    "StepExportOptions",
+    "StepExportReport",
+    "StepValidationReport",
+    "ThermalSpoke",
+    "TrueTypeFontReader",
+    "TuneResult",
+    "auto_place_components",
+    "auto_route_board",
+    "autoroute",
+    "check_diff_pairs",
+    "check_matched_lengths",
+    "clip_pour",
+    "dfm_verify",
+    "discover_cjk_font_path",
+    "estimate_diff_impedance",
+    "expand_primitive_to_polygon",
+    "export_board_step",
+    "has_system_cjk_font",
+    "length_tuning",
+    "measure_net_length",
+    "panelize",
+    "panelize_board",
+    "parse_excellon",
+    "parse_gerber",
+    "polygon_difference",
+    "polygon_intersection",
+    "pour_engine",
+    "render_text_polylines",
+    "step_export",
+    "text_metrics",
+    "tune_net_length",
+    "validate_step_text",
+    "vector_font",
+    "verify_manufacturing_dir",
 ]

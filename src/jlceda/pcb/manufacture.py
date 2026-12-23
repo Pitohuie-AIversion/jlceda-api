@@ -21,6 +21,7 @@ from jlceda.core.geometry import (
 from jlceda.lib.models import PadShape, PadType
 from jlceda.pcb.document import PCB_Document
 from jlceda.pcb.layers import PCB_LayerId, _coerce_layer_id
+from jlceda.pcb.pour_engine import CopperFace, PourClipResult, clip_pour
 from jlceda.pcb.primitives import (
     PCB_PrimitiveArc,
     PCB_PrimitiveComponent,
@@ -172,8 +173,10 @@ def _emit_pour_clearances_and_thermals(
     apertures: _ApertureTable,
     body_lines: list[str],
     current_dcode: int | None,
+    *,
+    clip_result: PourClipResult | None = None,
 ) -> int | None:
-    """Subtract foreign copper/holes/keepouts via %LPC*% and restore thermal spokes in %LPD*%."""
+    """Subtract foreign copper/holes/keepouts via %LPC*% and restore collision-checked thermal spokes in %LPD*%."""
     pour_shape = ("polygon", pour.points)
     clr = pour.clearance_mm
     tol = clr + 1e-3
@@ -230,7 +233,15 @@ def _emit_pour_clearances_and_thermals(
         elif isinstance(other, PCB_PrimitiveRegion):
             if other.region_type not in ("KEEPOUT", "CUTOUT"):
                 continue
-            if other.layer not in (lid, int(PCB_LayerId.KEEPOUT), int(PCB_LayerId.MULTI_LAYER)):
+            applies = other.layer in (
+                lid,
+                int(PCB_LayerId.KEEPOUT),
+                int(PCB_LayerId.MULTI_LAYER),
+            ) or (
+                other.region_type == "CUTOUT"
+                and other.layer == int(PCB_LayerId.BOARD_OUTLINE)
+            )
+            if not applies:
                 continue
             if distance_between_shapes(pour_shape, ("polygon", other.points)) <= 1e-3:
                 clear_ops.append(("region", other.points))
@@ -276,7 +287,18 @@ def _emit_pour_clearances_and_thermals(
     body_lines.append("%LPD*%")
     current_dcode = None
 
-    if thermal_pads:
+    if clip_result is not None:
+        kept_spokes = [sp for sp in clip_result.thermal_spokes if sp.kept]
+        if kept_spokes:
+            body_lines.append("G04 THERMAL_RELIEFS*")
+            for spoke in kept_spokes:
+                dcode = apertures.circle(spoke.width_mm)
+                if current_dcode != dcode:
+                    body_lines.append(f"D{dcode}*")
+                    current_dcode = dcode
+                body_lines.append(f"{_gerber_xy(spoke.start.x, spoke.start.y)}D02*")
+                body_lines.append(f"{_gerber_xy(spoke.end.x, spoke.end.y)}D01*")
+    elif thermal_pads:
         body_lines.append("G04 THERMAL_RELIEFS*")
         origin = Point2D(x=0.0, y=0.0)
         for pad, w_pos, w_rot in thermal_pads:
@@ -291,6 +313,61 @@ def _emit_pour_clearances_and_thermals(
                 tip = rotate_point(Point2D(x=dx, y=dy), origin, w_rot, mirrored=False)
                 body_lines.append(f"{_gerber_xy(w_pos.x, w_pos.y)}D02*")
                 body_lines.append(f"{_gerber_xy(w_pos.x + tip.x, w_pos.y + tip.y)}D01*")
+    return current_dcode
+
+
+def _emit_faces_outer_and_holes(
+    faces: list[CopperFace],
+    body_lines: list[str],
+    current_dcode: int | None,
+) -> int | None:
+    """Emit CopperFace outer contours and %LPC*% holes in outermost-first order.
+
+    Sorting by descending ``polygon_area(face.outer)`` guarantees any enclosing face
+    and its ``%LPC*%`` holes are painted before any kept face nested inside those holes.
+    """
+    ordered_faces = sorted(
+        faces,
+        key=lambda face: polygon_area(face.outer),
+        reverse=True,
+    )
+    for face in ordered_faces:
+        _emit_polygon_region(body_lines, face.outer)
+        if face.holes:
+            body_lines.append("%LPC*%")
+            current_dcode = None
+            for hole in face.holes:
+                _emit_polygon_region(body_lines, hole)
+            body_lines.append("%LPD*%")
+            current_dcode = None
+    return current_dcode
+
+
+def _emit_clipped_pour_faces_and_spokes(
+    clip_res: PourClipResult,
+    apertures: _ApertureTable,
+    body_lines: list[str],
+    current_dcode: int | None,
+) -> int | None:
+    """Emit exact boolean-clipped CopperFace outer contours, %LPC*% holes, and kept thermal spokes."""
+    if clip_res.removed_islands:
+        body_lines.append(f"G04 REMOVED_ISLANDS {len(clip_res.removed_islands)}*")
+
+    current_dcode = _emit_faces_outer_and_holes(
+        clip_res.kept_faces, body_lines, current_dcode
+    )
+
+    kept_spokes = [sp for sp in clip_res.thermal_spokes if sp.kept]
+    if kept_spokes:
+        body_lines.append("G04 THERMAL_RELIEFS*")
+        for spoke in kept_spokes:
+            dcode = apertures.circle(spoke.width_mm)
+            if current_dcode != dcode:
+                body_lines.append(f"D{dcode}*")
+                current_dcode = dcode
+            body_lines.append(f"{_gerber_xy(spoke.start.x, spoke.start.y)}D02*")
+            body_lines.append(f"{_gerber_xy(spoke.end.x, spoke.end.y)}D01*")
+
     return current_dcode
 
 
@@ -411,12 +488,16 @@ def _validate_outline_for_export(board: PCB_Document) -> list[Point2D]:
 class PCB_ManufactureData:
     """Generates RS-274X Gerber, Excellon drill, CPL CSV, BOM CSV, and IPC netlist reports."""
 
-    def export_gerber_layer(
+    def _render_gerber_layer(
         self,
         board: PCB_Document,
         layer: int | PCB_LayerId,
+        *,
+        clipped_pours: bool,
+        remove_islands: bool = True,
+        clip_to_outline: bool = True,
     ) -> str:
-        """Render a single PCB layer into an RS-274X Gerber string."""
+        """Internal renderer for both standard and boolean-clipped Gerber layers."""
         if not isinstance(board, PCB_Document):
             raise ValidationError("board must be a PCB_Document instance")
         lid = _coerce_layer_id(layer)
@@ -444,7 +525,21 @@ class PCB_ManufactureData:
             for pt in outline[1:]:
                 body_lines.append(f"{_gerber_xy(pt.x, pt.y)}D01*")
 
-        for prim in board.list_primitives():
+        primitives = board.list_primitives()
+        if is_copper:
+            # Emit copper pours first (outermost first) so %LPC*% cutouts/antipads never erase
+            # nested inner pours or pads, vias, and tracks
+            pours = sorted(
+                (p for p in primitives if isinstance(p, PCB_PrimitivePour)),
+                key=lambda p: polygon_area(p.points),
+                reverse=True,
+            )
+            others = [p for p in primitives if not isinstance(p, PCB_PrimitivePour)]
+            ordered_primitives = pours + others
+        else:
+            ordered_primitives = primitives
+
+        for prim in ordered_primitives:
             if isinstance(prim, PCB_PrimitiveComponent):
                 for pad in prim.pads:
                     if pad.pad_type == PadType.NPTH:
@@ -556,11 +651,55 @@ class PCB_ManufactureData:
                     body_lines.append(
                         f"G04 POUR {_gerber_comment(prim.net_name)}*"
                     )
-                    _emit_polygon_region(body_lines, prim.points)
-                    if is_copper:
-                        current_dcode = _emit_pour_clearances_and_thermals(
-                            board, prim, lid, apertures, body_lines, current_dcode
+                    if is_copper and clipped_pours:
+                        clip_res = clip_pour(
+                            board,
+                            prim,
+                            remove_islands=remove_islands,
+                            clip_to_outline=clip_to_outline,
                         )
+                        current_dcode = _emit_clipped_pour_faces_and_spokes(
+                            clip_res, apertures, body_lines, current_dcode
+                        )
+                    elif is_copper:
+                        clip_res = clip_pour(
+                            board,
+                            prim,
+                            remove_islands=True,
+                            clip_to_outline=True,
+                        )
+                        if clip_res.kept_faces:
+                            current_dcode = _emit_faces_outer_and_holes(
+                                clip_res.kept_faces, body_lines, current_dcode
+                            )
+                            current_dcode = _emit_pour_clearances_and_thermals(
+                                board,
+                                prim,
+                                lid,
+                                apertures,
+                                body_lines,
+                                current_dcode,
+                                clip_result=clip_res,
+                            )
+                        elif clip_res.removed_islands:
+                            # Unanchored standalone pour: preserve outline-clipped region + %LPC*% antipads
+                            for face in sorted(
+                                clip_res.removed_islands,
+                                key=lambda f: polygon_area(f.outer),
+                                reverse=True,
+                            ):
+                                _emit_polygon_region(body_lines, face.outer)
+                            current_dcode = _emit_pour_clearances_and_thermals(
+                                board,
+                                prim,
+                                lid,
+                                apertures,
+                                body_lines,
+                                current_dcode,
+                                clip_result=clip_res,
+                            )
+                    else:
+                        _emit_polygon_region(body_lines, prim.points)
 
             elif isinstance(prim, PCB_PrimitiveRegion):
                 if prim.layer == lid and prim.region_type == "SOLID":
@@ -607,6 +746,31 @@ class PCB_ManufactureData:
         ]
         lines = header + apertures.definitions + body_lines + ["M02*"]
         return "\n".join(lines) + "\n"
+
+    def export_gerber_layer(
+        self,
+        board: PCB_Document,
+        layer: int | PCB_LayerId,
+    ) -> str:
+        """Render a single PCB layer into an RS-274X Gerber string."""
+        return self._render_gerber_layer(board, layer, clipped_pours=False)
+
+    def export_gerber_layer_clipped(
+        self,
+        board: PCB_Document,
+        layer: int | PCB_LayerId,
+        *,
+        remove_islands: bool = True,
+        clip_to_outline: bool = True,
+    ) -> str:
+        """Render a PCB layer using exact boolean-clipped pour faces, %LPC*% holes, and safe spokes."""
+        return self._render_gerber_layer(
+            board,
+            layer,
+            clipped_pours=True,
+            remove_islands=remove_islands,
+            clip_to_outline=clip_to_outline,
+        )
 
     def export_gerber_bundle(
         self,

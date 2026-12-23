@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -11,22 +12,33 @@ from typer.testing import CliRunner
 
 from jlceda import EdaAPI
 from jlceda.cli import app
+from jlceda.core.geometry import Point2D, point_in_polygon
+from jlceda.lib.models import PadShape, PadType
 from jlceda.lib.registry import LIB_LibrariesList
-from jlceda.pcb.dfm_verify import (
+from jlceda.pcb import (
     DfmIssue,
     DfmRules,
     DfmVerifyReport,
     ExcellonParseSummary,
     GerberParseSummary,
+    PCB_Document,
+    PCB_LayerId,
+    PCB_ManufactureData,
+    PCB_PrimitivePad,
+    clip_pour,
+    dfm_verify,
     parse_excellon,
     parse_gerber,
+    pour_engine,
+    render_text_polylines,
+    vector_font,
     verify_manufacturing_dir,
 )
-from jlceda.pcb.document import PCB_Document
-from jlceda.pcb.layers import PCB_LayerId
-from jlceda.pcb.manufacture import PCB_ManufactureData
 
 runner = CliRunner()
+_EXAMPLE_EPRJ2 = Path(
+    r"X:\Users\Administrator\Documents\LCEDA-Pro\example-projects\示例工程_快速入门.eprj2"
+)
 
 
 def _build_clean_board(name: str = "CleanDfmBoard") -> PCB_Document:
@@ -438,3 +450,297 @@ def test_cli_verify_mfg_directory_and_epro(tmp_path: Path) -> None:
     # Missing path returns non-zero exit code
     res_missing = runner.invoke(app, ["verify-mfg", str(tmp_path / "no_such_target")])
     assert res_missing.exit_code != 0
+
+
+# ---------------------------------------------------------------------------
+# 4. CJK Silkscreen Vector Gerber Integration Tests
+# ---------------------------------------------------------------------------
+
+
+def test_cjk_silkscreen_gerber_emits_real_vector_glyphs_and_parses_cleanly() -> None:
+    assert dfm_verify.parse_gerber is parse_gerber
+    assert pour_engine.clip_pour is clip_pour
+    assert vector_font.render_text_polylines is render_text_polylines
+
+    board = PCB_Document(name="CjkSilkBoard", copper_layers=2)
+    board.set_board_outline([(0, 0), (60, 0), (60, 40), (0, 40)], auto_close=True)
+    board.create_text(
+        "嘉立创电源板",
+        30.0,
+        20.0,
+        layer=PCB_LayerId.TOP_SILK,
+        height=2.0,
+        stroke_width=0.15,
+    )
+
+    gto = PCB_ManufactureData().export_gerber_layer(board, PCB_LayerId.TOP_SILK)
+    assert "G04 TEXT 嘉立创电源板*" in gto
+
+    summary = parse_gerber(gto, filename="Gerber_TopSilkscreenLayer.GTO")
+    assert summary.syntax_errors == []
+    assert summary.has_eof is True
+    assert summary.final_polarity == "LPD"
+    assert summary.min_aperture_mm == pytest.approx(0.15)
+    # Real CJK glyphs (TrueType or built-in CJK strokes) produce far more draws than 6x4=24 fallback boxes
+    assert summary.draw_count > 30
+    assert summary.bbox is not None
+    # Verify text stays within centered DRC009 bounding box around (30, 20)
+    # 6 chars * 2.0 * 0.6 = 7.2 mm wide -> x in [26.4, 33.6], y in [19.0, 21.0]
+    assert summary.bbox.min_x >= 26.4 - 1e-4
+    assert summary.bbox.max_x <= 33.6 + 1e-4
+    assert summary.bbox.min_y >= 19.0 - 1e-4
+    assert summary.bbox.max_y <= 21.0 + 1e-4
+
+
+# ---------------------------------------------------------------------------
+# 5. Clipped Pour Gerber Integration Tests (Islands, Holes, Thermal Spokes, Outline)
+# ---------------------------------------------------------------------------
+
+
+def test_clipped_pour_gerber_removes_dead_islands_and_cuts_interior_holes() -> None:
+    board = PCB_Document(name="ClippedPourBoard", copper_layers=2)
+    board.set_board_outline([(0, 0), (40, 0), (40, 20), (0, 20)], auto_close=True)
+    # Pour intentionally extends beyond board outline to verify outline clipping
+    board.create_pour(
+        [(-5, -5), (45, -5), (45, 25), (-5, 25)],
+        net_name="GND",
+        layer=PCB_LayerId.TOP_LAYER,
+        clearance_mm=0.3,
+        thermal_relief=False,
+    )
+    # Same-net GND anchor ONLY in left half (x=8, y=10)
+    board.create_pad(
+        PCB_PrimitivePad(
+            pad_number="G1",
+            shape=PadShape.ROUND,
+            pad_type=PadType.SMD,
+            layer=1,
+            x=8.0,
+            y=10.0,
+            width=1.4,
+            height=1.4,
+            net_name="GND",
+        )
+    )
+    # Foreign-net track splitting the pour vertically at x=20
+    board.create_track((20.0, -2.0), (20.0, 22.0), width=1.0, layer=1, net_name="SIG")
+    # Interior foreign-net via inside left half -> creates an interior hole in the left face
+    board.create_via(13.0, 10.0, diameter=0.8, drill_diameter=0.4, net_name="VCC")
+
+    mfg = PCB_ManufactureData()
+
+    # 1. export_gerber_layer_clipped with remove_islands=True
+    gtl_clipped = mfg.export_gerber_layer_clipped(
+        board, PCB_LayerId.TOP_LAYER, remove_islands=True, clip_to_outline=True
+    )
+    assert "G04 REMOVED_ISLANDS 1*" in gtl_clipped
+    assert "%LPC*%" in gtl_clipped
+    assert "%LPD*%" in gtl_clipped
+    sum_clipped = parse_gerber(gtl_clipped, filename="clipped.GTL")
+    assert sum_clipped.syntax_errors == []
+    assert sum_clipped.has_eof is True
+    assert sum_clipped.final_polarity == "LPD"
+    # Outer left face + interior hole around VCC via => at least 2 G36/G37 regions & 2 polarity switches
+    assert sum_clipped.region_count >= 2
+    assert sum_clipped.polarity_switches >= 2
+    assert sum_clipped.bbox is not None
+    # Right island (x > 20.8) must be removed; left pour clipped cleanly at x >= 0.0
+    assert sum_clipped.bbox.min_x >= -1e-4
+    assert sum_clipped.bbox.max_x <= 20.0 + 1e-4
+
+    # 2. export_gerber_layer_clipped with remove_islands=False keeps right half up to outline x=40.0
+    gtl_with_islands = mfg.export_gerber_layer_clipped(
+        board, PCB_LayerId.TOP_LAYER, remove_islands=False, clip_to_outline=True
+    )
+    sum_with_islands = parse_gerber(gtl_with_islands, filename="with_islands.GTL")
+    assert sum_with_islands.syntax_errors == []
+    assert sum_with_islands.bbox is not None
+    assert sum_with_islands.bbox.max_x == pytest.approx(40.0, abs=1e-3)
+    assert sum_with_islands.bbox.min_x == pytest.approx(0.0, abs=1e-3)
+
+
+def test_pour_gerber_omits_colliding_thermal_spokes() -> None:
+    board = PCB_Document(name="ThermalCollisionBoard", copper_layers=2)
+    board.set_board_outline([(0, 0), (40, 0), (40, 30), (0, 30)], auto_close=True)
+    board.create_pour(
+        [(2, 2), (38, 2), (38, 28), (2, 28)],
+        net_name="GND",
+        layer=PCB_LayerId.TOP_LAYER,
+        clearance_mm=0.25,
+        thermal_relief=True,
+    )
+    # Same-net GND pad at (20, 15), size 1.6 x 1.2
+    board.create_pad(
+        PCB_PrimitivePad(
+            pad_number="G1",
+            shape=PadShape.RECT,
+            pad_type=PadType.SMD,
+            layer=1,
+            x=20.0,
+            y=15.0,
+            width=1.6,
+            height=1.2,
+            net_name="GND",
+        )
+    )
+    # Foreign-net track directly blocking the +X spoke at x=21.2
+    board.create_track((21.2, 12.0), (21.2, 18.0), width=0.3, layer=1, net_name="VCC")
+
+    mfg = PCB_ManufactureData()
+    gtl_clipped = mfg.export_gerber_layer_clipped(board, PCB_LayerId.TOP_LAYER)
+    gtl_standard = mfg.export_gerber_layer(board, PCB_LayerId.TOP_LAYER)
+
+    for label, gtl in (("clipped", gtl_clipped), ("standard", gtl_standard)):
+        summary = parse_gerber(gtl, filename=f"{label}.GTL")
+        assert summary.syntax_errors == [], f"{label} syntax errors: {summary.syntax_errors}"
+        assert summary.has_eof is True
+        assert summary.final_polarity == "LPD"
+        assert "G04 THERMAL_RELIEFS*" in gtl
+        thermal_block = gtl.split("G04 THERMAL_RELIEFS*", 1)[1]
+        # Exactly 3 surviving spokes (east spoke blocked by VCC track is omitted!)
+        assert thermal_block.count("X20000000Y15000000D02*") == 3
+
+
+def _eval_gerber_region_copper_at(gerber_text: str, x_mm: float, y_mm: float) -> bool:
+    """Replay Gerber G36/G37 region paint order with %LPD*%/%LPC*% polarity at (x_mm, y_mm)."""
+    polarity = "LPD"
+    in_region = False
+    verts: list[Point2D] = []
+    painted = False
+    pt = Point2D(x=x_mm, y=y_mm)
+    coord_re = re.compile(r"^X(-?\d+)Y(-?\d+)D0[12]\*$")
+
+    for raw in gerber_text.splitlines():
+        line = raw.strip()
+        if line == "%LPD*%":
+            polarity = "LPD"
+        elif line == "%LPC*%":
+            polarity = "LPC"
+        elif line == "G36*":
+            in_region = True
+            verts = []
+        elif line == "G37*":
+            in_region = False
+            if len(verts) >= 4 and verts[0] == verts[-1]:
+                ring = verts[:-1]
+            else:
+                ring = verts
+            if len(ring) >= 3 and point_in_polygon(pt, ring, tol=1e-5):
+                painted = polarity == "LPD"
+            verts = []
+        elif in_region:
+            m = coord_re.match(line)
+            if m:
+                verts.append(Point2D(x=int(m.group(1)) / 1_000_000.0, y=int(m.group(2)) / 1_000_000.0))
+    return painted
+
+
+def test_nested_kept_face_not_erased_by_enclosing_lpc_hole() -> None:
+    """Regression: outer frame (smaller net_area) must emit before nested inner face (larger net_area)."""
+    board = PCB_Document(name="NestedKeptFaces", copper_layers=2)
+    board.set_board_outline([(0, 0), (14, 0), (14, 14), (0, 14)], auto_close=True)
+    board.create_pour(
+        [(0, 0), (14, 0), (14, 14), (0, 14)],
+        net_name="GND",
+        layer=PCB_LayerId.TOP_LAYER,
+        clearance_mm=0.3,
+        thermal_relief=False,
+    )
+    # Closed foreign-net track ring splitting the 14x14 pour into outer frame + inner 9x9 island
+    ring = [(2.0, 2.0), (12.0, 2.0), (12.0, 12.0), (2.0, 12.0)]
+    for i in range(4):
+        board.create_track(ring[i], ring[(i + 1) % 4], width=0.4, layer=1, net_name="SIG")
+    # Anchor BOTH outer frame (0.7, 0.7) and inner island (7.0, 7.0) to GND
+    board.create_via(0.7, 0.7, diameter=0.6, drill_diameter=0.3, net_name="GND")
+    board.create_via(7.0, 7.0, diameter=0.6, drill_diameter=0.3, net_name="GND")
+    # Depth-3 foreign-net via inside the inner island at (5.0, 5.0)
+    board.create_via(5.0, 5.0, diameter=0.8, drill_diameter=0.4, net_name="VCC")
+
+    mfg = PCB_ManufactureData()
+    for label, gtl in (
+        ("clipped", mfg.export_gerber_layer_clipped(board, PCB_LayerId.TOP_LAYER)),
+        ("standard", mfg.export_gerber_layer(board, PCB_LayerId.TOP_LAYER)),
+    ):
+        summary = parse_gerber(gtl, filename=f"{label}.GTL")
+        assert summary.syntax_errors == [], f"{label}: {summary.syntax_errors}"
+        assert summary.has_eof is True
+        assert summary.final_polarity == "LPD"
+        # Outer frame kept, foreign ring cleared, inner 9x9 island preserved, depth-3 foreign via cleared
+        assert _eval_gerber_region_copper_at(gtl, 0.7, 0.7) is True, f"{label}: outer frame missing"
+        assert _eval_gerber_region_copper_at(gtl, 2.0, 7.0) is False, f"{label}: foreign ring not cleared"
+        assert _eval_gerber_region_copper_at(gtl, 7.0, 7.0) is True, f"{label}: nested inner island erased!"
+        assert _eval_gerber_region_copper_at(gtl, 5.0, 5.0) is False, f"{label}: depth-3 foreign via hole missing"
+
+
+def test_trapped_unanchored_dead_island_removed_in_standard_and_clipped_gerber() -> None:
+    """Regression: unanchored 9x9 island trapped inside closed foreign ring must be cleared in export_gerber_layer."""
+    board = PCB_Document(name="TrappedDeadIsland", copper_layers=2)
+    board.set_board_outline([(0, 0), (14, 0), (14, 14), (0, 14)], auto_close=True)
+    board.create_pour(
+        [(0, 0), (14, 0), (14, 14), (0, 14)],
+        net_name="GND",
+        layer=PCB_LayerId.TOP_LAYER,
+        clearance_mm=0.3,
+        thermal_relief=False,
+    )
+    ring = [(2.0, 2.0), (12.0, 2.0), (12.0, 12.0), (2.0, 12.0)]
+    for i in range(4):
+        board.create_track(ring[i], ring[(i + 1) % 4], width=0.4, layer=1, net_name="SIG")
+    # Anchor ONLY the outer frame; inner 9x9 region is unanchored dead copper
+    board.create_via(0.7, 0.7, diameter=0.6, drill_diameter=0.3, net_name="GND")
+
+    clip_res = clip_pour(board, board.list_primitives(kind="pour")[0])
+    assert len(clip_res.kept_faces) == 1
+    assert len(clip_res.kept_faces[0].holes) == 1
+    assert len(clip_res.removed_islands) == 1
+
+    mfg = PCB_ManufactureData()
+    for label, gtl in (
+        ("standard", mfg.export_gerber_layer(board, PCB_LayerId.TOP_LAYER)),
+        ("clipped", mfg.export_gerber_layer_clipped(board, PCB_LayerId.TOP_LAYER)),
+    ):
+        summary = parse_gerber(gtl, filename=f"{label}.GTL")
+        assert summary.syntax_errors == [], f"{label}: {summary.syntax_errors}"
+        assert summary.has_eof is True
+        assert summary.final_polarity == "LPD"
+        assert _eval_gerber_region_copper_at(gtl, 0.7, 0.7) is True, f"{label}: outer frame missing"
+        assert _eval_gerber_region_copper_at(gtl, 7.0, 7.0) is False, f"{label}: trapped dead island survived!"
+
+
+# ---------------------------------------------------------------------------
+# 6. Real EasyEDA Pro Example Project (`示例工程_快速入门.eprj2`) CLI Verification
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(
+    not _EXAMPLE_EPRJ2.is_file(),
+    reason="EasyEDA Pro example project 示例工程_快速入门.eprj2 not present on this host",
+)
+def test_cli_verify_mfg_on_real_example_eprj2() -> None:
+    # Default min-aperture (0.08 mm) reports only the authentic 0.0508 mm silkscreen arc (DFM004),
+    # with zero syntax errors and zero DFM007 (oversized GND pour is clipped inside GKO outline!).
+    res_default = runner.invoke(app, ["verify-mfg", str(_EXAMPLE_EPRJ2), "--json"])
+    assert res_default.exit_code != 0
+    default_data = json.loads(res_default.stdout)
+    assert default_data["passed"] is False
+    codes = {iss["code"] for iss in default_data["issues"]}
+    assert codes == {"DFM004"}
+
+    # With --min-aperture 0.05, the entire exported fabrication package passes cleanly!
+    res_ok = runner.invoke(
+        app,
+        ["verify-mfg", str(_EXAMPLE_EPRJ2), "--min-aperture", "0.05", "--json"],
+    )
+    assert res_ok.exit_code == 0, res_ok.output
+    data = json.loads(res_ok.stdout)
+    assert data["passed"] is True
+    assert data["issues"] == []
+    assert len(data["gerber_files"]) >= 9
+    assert len(data["drill_files"]) >= 1
+    assert data["bom_rows"] > 0
+    assert data["cpl_rows"] > 0
+    gto_entries = [g for g in data["gerber_files"] if g["filename"].endswith(".GTO")]
+    assert len(gto_entries) == 1
+    # Authentic Chinese silkscreen text in 示例工程_快速入门.eprj2 renders dense vector strokes
+    assert gto_entries[0]["draw_count"] > 1000
+    assert gto_entries[0]["syntax_errors"] == []

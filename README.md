@@ -6,6 +6,7 @@
 | --- | --- |
 | 跑通第一个工程 | [安装](#安装)后运行 [LED 示例](examples/led_board.py) |
 | 检查已有工程、转换格式或导出生产资料 | [工程操作指南](docs/USAGE.md) |
+| 自动布线、拼板、导出 STEP 或估算 BOM 成本 | [PCB 操作示例](docs/USAGE.md#自动布线拼板与成本估算) |
 | 连接桌面客户端 | [下载插件 v0.1.3](extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.3.eext) · [安装、连接与排错](extension/easyeda-pro-bridge/README.md) |
 | 编写自动化脚本 | [Python 示例与模块索引](docs/USAGE.md#python-接口) · [接口目录](docs/INTERFACE_CATALOG.md) |
 

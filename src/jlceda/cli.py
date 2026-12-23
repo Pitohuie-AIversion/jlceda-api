@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import signal
 import sys
@@ -20,14 +22,24 @@ from jlceda.dmt.models import DMT_Board, DMT_ProjectInfo
 from jlceda.dmt.native import convert_project, detect_archive_format
 from jlceda.dmt.project import DMT_Project
 from jlceda.eda import EdaAPI
+from jlceda.lib.lcsc_pricing import LcscPricingClient
 from jlceda.lib.registry import LIB_LibrariesList
 from jlceda.live.client import LiveEdaClient
+from jlceda.pcb.autoroute import (
+    AutoPlaceReport,
+    AutoRouteConfig,
+    auto_place_components,
+    auto_route_board,
+)
 from jlceda.pcb.dfm_verify import DfmRules, DfmVerifyReport, verify_manufacturing_dir
 from jlceda.pcb.document import PCB_Document
 from jlceda.pcb.drc import DrcReport, PCB_DRC
 from jlceda.pcb.manufacture import PCB_ManufactureData
+from jlceda.pcb.panelize import PanelConfig, PanelSeparationMode, panelize_board
+from jlceda.pcb.step_export import StepExportOptions, export_board_step
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.erc import ErcReport, SCH_DRC
+from jlceda.sch.manufacture import SCH_ManufactureData
 from jlceda.sys.rpc_server import SYS_RpcServer
 
 app = typer.Typer(
@@ -613,6 +625,310 @@ def cmd_verify_mfg(
 
     if not report.passed:
         raise typer.Exit(code=1)
+
+
+def _extract_project_bom_rows(
+    sch_docs: list[SCH_Document],
+    pcb_docs: list[PCB_Document],
+    lib_registry: LIB_LibrariesList,
+) -> list[dict[str, Any]]:
+    if sch_docs:
+        sch_rows = SCH_ManufactureData().extract_bom(sch_docs, lib_registry=lib_registry)
+        if sch_rows:
+            return sch_rows
+
+    if pcb_docs:
+        pcb_rows: list[dict[str, Any]] = []
+        mfg = PCB_ManufactureData()
+        for pcb_doc in pcb_docs:
+            csv_text = mfg.export_bom_csv(pcb_doc)
+            reader = csv.DictReader(io.StringIO(csv_text))
+            for row in reader:
+                pcb_rows.append(dict(row))
+        return pcb_rows
+
+    return []
+
+
+@app.command("autoroute")
+def cmd_autoroute(
+    epro_path: Path = typer.Argument(..., help="Path to source project archive."),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="Destination project archive path (.epro or .epro2) containing the routed board.",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name (defaults to the single board if exactly one exists).",
+    ),
+    auto_place: bool = typer.Option(
+        False,
+        "--auto-place",
+        help="Run deterministic force-directed component placement before routing.",
+    ),
+    grid: float = typer.Option(
+        0.25,
+        "--grid",
+        help="Routing grid pitch in mm.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output autoroute report as JSON."),
+) -> None:
+    """Optionally auto-place and multi-layer A* auto-route a PCB board, saving to a project archive."""
+    project, project_info, _, _, pcb_docs = _load_project_bundle(epro_path)
+    selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+
+    place_report: AutoPlaceReport | None = None
+    try:
+        if auto_place:
+            place_report = auto_place_components(pcb_doc)
+        route_cfg = AutoRouteConfig(grid_mm=grid)
+        route_report = auto_route_board(pcb_doc, config=route_cfg)
+        project.update_board_data(selected_meta.uuid, pcb_doc.to_dict())
+        saved_path = project.save_project(out, overwrite=True)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    payload = {
+        "board_uuid": selected_meta.uuid,
+        "board_name": selected_meta.name,
+        "output_path": str(saved_path),
+        "auto_place": place_report.model_dump(mode="json") if place_report is not None else None,
+        "autoroute": route_report.model_dump(mode="json"),
+    }
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    if place_report is not None:
+        console.print(
+            f"[cyan]Auto-placed {selected_meta.name}[/cyan]: moved={place_report.components_moved}, "
+            f"HPWL {place_report.hpwl_before_mm:.2f} -> {place_report.hpwl_after_mm:.2f} mm, "
+            f"overlaps={place_report.overlapping_pairs}"
+        )
+    console.print(
+        f"[green]Autorouted {selected_meta.name}[/green] -> {saved_path}: "
+        f"{route_report.nets_routed}/{route_report.nets_attempted} nets routed, "
+        f"{route_report.tracks_created} tracks, {route_report.vias_created} vias, "
+        f"remaining_airwires={route_report.remaining_airwires}, "
+        f"total_length={route_report.total_length_mm:.2f} mm"
+    )
+    if route_report.failed_nets:
+        console.print(f"  [yellow]Failed nets:[/yellow] {', '.join(route_report.failed_nets)}")
+
+
+@app.command("panelize")
+def cmd_panelize(
+    epro_path: Path = typer.Argument(..., help="Path to source project archive."),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="Destination project archive path (.epro or .epro2) containing the panelized board.",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name (defaults to the single board if exactly one exists).",
+    ),
+    rows: int = typer.Option(2, "--rows", help="Number of board rows in the panel."),
+    cols: int = typer.Option(2, "--cols", help="Number of board columns in the panel."),
+    mode: str = typer.Option(
+        "vcut",
+        "--mode",
+        "-m",
+        help="Separation mode: 'vcut' or 'mousebites'.",
+    ),
+    rail: float = typer.Option(
+        5.0,
+        "--rail",
+        help="Top and bottom breakaway rail width in mm (0 to disable rails).",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output panelization report as JSON."),
+) -> None:
+    """Tile a PCB board into a production panel (V-Cut or Mousebites) and save to a project archive."""
+    clean_mode = mode.strip().lower()
+    if clean_mode not in (PanelSeparationMode.VCUT.value, PanelSeparationMode.MOUSEBITES.value):
+        _console(stderr=True).print(
+            f"[red]Error: --mode must be 'vcut' or 'mousebites', got {mode!r}[/red]"
+        )
+        raise typer.Exit(code=1)
+
+    project, project_info, _, _, pcb_docs = _load_project_bundle(epro_path)
+    selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+
+    try:
+        cfg = PanelConfig(
+            rows=rows,
+            cols=cols,
+            separation_mode=PanelSeparationMode(clean_mode),
+            rail_width_mm=rail,
+        )
+        panel_doc, report = panelize_board(pcb_doc, config=cfg)
+        project.update_board_data(selected_meta.uuid, panel_doc.to_dict())
+        saved_path = project.save_project(out, overwrite=True)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    payload = {
+        "board_uuid": selected_meta.uuid,
+        "board_name": selected_meta.name,
+        "panel_board_name": panel_doc.name,
+        "output_path": str(saved_path),
+        "report": report.model_dump(mode="json"),
+    }
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Panelized {selected_meta.name}[/green] ({report.rows}x{report.cols} "
+        f"{report.separation_mode.value}, {report.panel_width_mm:.2f}x{report.panel_height_mm:.2f} mm) "
+        f"-> {saved_path}"
+    )
+    console.print(
+        f"  Boards: {report.board_count} | V-Cut lines: {report.vcut_lines} | "
+        f"Mousebite holes: {report.mousebite_holes} | Tooling holes: {report.tooling_holes} | "
+        f"Fiducials: {report.fiducials}"
+    )
+
+
+@app.command("export-step")
+def cmd_export_step(
+    epro_path: Path = typer.Argument(..., help="Path to source project archive."),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="Destination STEP AP214 file path (e.g. board.step).",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name (defaults to the single board if exactly one exists).",
+    ),
+    thickness: float = typer.Option(
+        1.6,
+        "--thickness",
+        help="PCB substrate thickness in mm.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output STEP export report as JSON."),
+) -> None:
+    """Export a PCB board and placed components to ISO-10303-21 STEP AP214 3D geometry."""
+    project, project_info, _, _, pcb_docs = _load_project_bundle(epro_path)
+    selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+
+    try:
+        opts = StepExportOptions(board_thickness_mm=thickness, output_path=out)
+        _, report = export_board_step(pcb_doc, options=opts)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    payload = report.model_dump(mode="json")
+    payload["board_uuid"] = selected_meta.uuid
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Exported STEP AP214 for {report.board_name}[/green] "
+        f"({report.solid_count} solids, {report.component_solids} components, "
+        f"{report.entity_count} entities, thickness={report.board_thickness_mm:.2f} mm) "
+        f"-> {report.output_path}"
+    )
+
+
+@app.command("quote-bom")
+def cmd_quote_bom(
+    epro_path: Path = typer.Argument(..., help="Path to source project archive."),
+    qty: int = typer.Option(
+        10,
+        "--qty",
+        "-q",
+        help="Number of assembled boards to quote.",
+    ),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        "-o",
+        help="Optional output path for quoted BOM CSV.",
+    ),
+    as_json: bool = typer.Option(False, "--json", help="Output BOM quote report as JSON."),
+) -> None:
+    """Quote project BOM cost and stock availability using the LCSC pricing catalog."""
+    _, project_info, lib_registry, sch_docs, pcb_docs = _load_project_bundle(epro_path)
+
+    try:
+        bom_rows = _extract_project_bom_rows(sch_docs, pcb_docs, lib_registry)
+        client = LcscPricingClient()
+        report = client.quote_bom(bom_rows, boards_qty=qty)
+        saved_csv: str | None = None
+        if out is not None:
+            client.export_quote_csv(report, output_path=out)
+            saved_csv = str(Path(out).resolve())
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    payload = report.model_dump(mode="json")
+    payload["project_name"] = project_info.name
+    if saved_csv is not None:
+        payload["output_path"] = saved_csv
+
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[bold]BOM Quote [{project_info.name}][/bold] ({report.boards_qty} boards): "
+        f"Total=${report.total_cost_usd:.4f} USD | Unit=${report.unit_board_cost_usd:.4f}/board | "
+        f"Priced={report.priced_lines} | Unpriced={report.unpriced_lines}"
+    )
+    table = Table(title="LCSC BOM Pricing")
+    table.add_column("Designators", style="cyan")
+    table.add_column("LCSC Part")
+    table.add_column("MPN")
+    table.add_column("Total Qty", justify="right")
+    table.add_column("Unit USD", justify="right")
+    table.add_column("Line USD", justify="right")
+    table.add_column("Status")
+    for line in report.lines:
+        table.add_row(
+            line.designators,
+            line.lcsc_part or "-",
+            line.mpn,
+            str(line.total_qty),
+            f"{line.unit_price_usd:.4f}" if line.unit_price_usd is not None else "-",
+            f"{line.line_total_usd:.4f}" if line.line_total_usd is not None else "-",
+            line.status,
+        )
+    console.print(table)
+    if saved_csv is not None:
+        console.print(f"Saved quote CSV -> {saved_csv}")
 
 
 @live_app.command("ping")

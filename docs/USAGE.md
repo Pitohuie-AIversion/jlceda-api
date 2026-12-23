@@ -60,6 +60,24 @@ jlceda verify-mfg .\mfg-check --min-aperture 0.08 --min-drill 0.15 --json
 
 两个阈值分别是最小光圈尺寸和最小钻孔直径，单位均为 mm。请按板厂工艺调整。`verify-mfg` 检查导出结果，即使通过也应复核设计规则和生产预览。需要由桌面客户端导出时，使用[桌面导出命令](../extension/easyeda-pro-bridge/README.md#检查与导出)。
 
+## 自动布线、拼板与成本估算
+
+下面四个命令各自读取原工程，输出到不同文件。若要对布线结果拼板，请先对 `routed.epro` 执行 DRC，再把拼板命令的输入换成该文件。
+
+```powershell
+jlceda autoroute led_board.epro --out routed.epro
+jlceda drc routed.epro --board MainPCB
+jlceda panelize led_board.epro --rows 2 --cols 2 --mode vcut --out panel.epro
+jlceda export-step led_board.epro --out board.step
+jlceda quote-bom led_board.epro --qty 10 --out quote.csv
+```
+
+- **布线**。先查看 `remaining_airwires`。首页示例已经布线，出现 `0/0 nets routed` 属于预期结果。`--grid` 指定网格间距（mm），`--auto-place` 会在布线前调整器件布局。
+- **等长与差分对**。Python 脚本可从 `jlceda.pcb` 导入 `measure_net_length`、`check_matched_lengths`、`check_diff_pairs` 和 `tune_net_length`。参见[等长测试示例](../tests/test_pcb_length_tuning.py)。
+- **拼板**。示例生成两行两列的 V 割拼板。使用邮票孔时改为 `--mode mousebites`。`--rail` 指定上下工艺边宽度（mm）。
+- **三维导出**。`export-step` 离线生成 STEP AP214 文件。按实际板厚设置 `--thickness`，默认值为 1.6 mm。
+- **估价**。`--qty 10` 表示组装十块板。命令使用离线价格估算物料成本，留意 `Unpriced` 中未计价的条目。下单前请核实当前库存与实际价格。
+
 ## Python 接口
 
 在示例工程所在目录运行以下代码，读取工程并打印名称。完整的创建、布线和保存流程见 [led_board.py](../examples/led_board.py)。

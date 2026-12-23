@@ -1,114 +1,72 @@
-# 嘉立创EDA (`jlceda`) Core Design Interfaces
+# 嘉立创 EDA 专业版 Python 工具集 · jlceda
 
-A complete, headless Python engineering SDK and CLI toolchain implementing EasyEDA Pro (嘉立创EDA) core design interfaces across system services, project/document management, component libraries, schematic capture/ERC/netlist, PCB layout/DRC/manufacturing, and a unified `eda` facade.
+用 Python 或命令行创建原理图和 PCB、检查工程、导出制造文件。处理本地工程时可以独立运行。要操作嘉立创 EDA 专业版中打开的画布，还需安装 **jlceda Python RPC Bridge** 插件。
 
-## Architecture
+| 我想做什么 | 从这里开始 |
+| --- | --- |
+| 跑通第一个工程 | [安装](#安装)后运行 [LED 示例](examples/led_board.py) |
+| 检查已有工程、转换格式或导出生产资料 | [工程操作指南](docs/USAGE.md) |
+| 连接桌面客户端 | [下载插件 v0.1.3](extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.3.eext) · [安装、连接与排错](extension/easyeda-pro-bridge/README.md) |
+| 编写自动化脚本 | [Python 示例与模块索引](docs/USAGE.md#python-接口) · [接口目录](docs/INTERFACE_CATALOG.md) |
 
-- **`jlceda.core`**: Canonical millimeter (`mm`) unit conversions (`mm`, `mil`, `inch`, `coord`), strict `JlcBaseModel` (`extra="forbid"`, `validate_assignment=True`), structured exception hierarchy (`JlcEdaError` -> `ValidationError`, `NotFoundError`, `ConflictError`, `SecurityError`, `StateError`, `BridgeError`, `RuleCheckError`, `ExportError`), validation invariants, and 2D computational geometry.
-- **`jlceda.sys`**: Workspace-sandboxed file manager (`SYS_Environment`, `SYS_FileManager`), atomic UTF-8 persistent JSON storage (`SYS_Storage`), wildcard pub-sub event bus (`SYS_MessageBus`), toast/dialog abstractions (`SYS_ToastMessage`, `SYS_Dialog`), and JSON-RPC 2.0 dispatcher (`SYS_Bridge`).
-- **`jlceda.dmt`**: Project lifecycle & Zip-Slip-hardened `.epro` ZIP archive serialization (`DMT_Project`), folder/schematic/board hierarchy models, selection state (`DMT_SelectControl`), and viewport/undo-redo stack (`DMT_EditorControl`).
-- **`jlceda.lib`**: Symbols, footprints (`SMD`, `THT`, `NPTH`), SPICE/IBIS simulation models, device pin-to-pad mapping validation, and built-in standard parts registry (`LIB_LibrariesList`).
-- **`jlceda.sch`**: Schematic primitives, device placement & auto-annotation (`SCH_Document`), connectivity graph & netlist extraction with SPICE/JSON export (`SCH_Netlist`), Electrical Rule Check `ERC001`–`ERC008` (`SCH_DRC`), and grouped BOM export (`SCH_ManufactureData`).
-- **`jlceda.pcb`**: 2/4/6-layer stackup (`PCB_Layer`), board outline validation, component placement/mirroring/flipping, `MULTI_LAYER` (`12`) THT/NPTH pad semantics, ECO netlist sync, copper-island MST ratsnest (`PCB_Document`), Design Rule Check `DRC001`–`DRC009` (`PCB_DRC`), and RS-274X Gerber, Excellon M48 drill, CPL CSV, BOM CSV, and IPC netlist exports (`PCB_ManufactureData`).
-- **`jlceda.eda`**: Unified `EdaAPI` facade and default `eda` singleton binding all domains together (`bind_schematic`, `bind_board`, `sync_active_to_project`, `load_project`, `sync_schematic_to_pcb`).
-- **`jlceda.live`**: Strongly-typed real-time desktop proxy SDK (`LiveEdaClient`, `LiveSchClient`, `LivePcbClient`, `LiveProjectSync`, `HttpCanvasTransport`, `RpcServerCanvasTransport`) operating over the bidirectional EasyEDA Pro `SYS_RpcServer` + `extension/easyeda-pro-bridge` (`v0.1.2`) channel, supporting live schematic/PCB read/create/move/delete, layer stackup, net highlighting & cross-probing, verbose ERC/DRC, real file exports (Gerber, BOM, CPL, PDF, IPC, DXF, STEP, PNG, SVG), and one-click project sync (`replace`/`upsert`).
-- **`jlceda.catalog`**: Machine-readable `INTERFACE_CATALOG` (190 declared public interfaces) and AST + live signature + `EdaAPI` attribute manifest verifier (`verify_manifest`). See [`docs/INTERFACE_CATALOG.md`](docs/INTERFACE_CATALOG.md).
-- **`jlceda.cli`**: Typer CLI (`jlceda`) for catalog inspection, manifest verification, `.epro` inspection/validation, ERC, DRC, manufacturing export, and `jlceda live` desktop bridge commands.
+## 安装
 
-## Installation
-
-Requires Python 3.11+ (tested on Python 3.14.7):
+需要 **Python 3.11 或更高版本**。克隆仓库或解压源码后，在含有 `pyproject.toml` 的根目录打开 PowerShell。以下示例使用 Windows，离线功能无需安装 Node.js 或桌面插件。
 
 ```powershell
-python -m pip install -e . --no-build-isolation --no-deps
+python --version
+python -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install -e .
+jlceda verify-manifest --strict
 ```
 
-## Quickstart (Python API)
+看到 `Manifest Verification: PASSED` 表示接口检查通过。重新打开终端后需再次激活虚拟环境。若 PowerShell 限制脚本执行，可跳过激活，将命令中的 `python` 和 `jlceda` 分别换成虚拟环境里的 `python.exe` 和 `jlceda.exe` 的完整路径。
 
-```python
-from pathlib import Path
-from jlceda import EdaAPI
-from jlceda.pcb import PCB_LayerId
+## 创建并检查 LED 工程
 
-api = EdaAPI(workspace_root=Path("./my_workspace"))
-proj = api.dmt_Project.create_project("LED_Board")
-sch = api.dmt_Project.create_schematic("Main")
-brd = api.dmt_Project.create_board("MainPCB", schematic_uuid=sch.uuid)
-
-# Bind schematic page and place parts
-api.bind_schematic(sch.pages[0].uuid)
-dev_r = api.lib_LibrariesList.get_device("R_0603")
-sym_r = api.lib_LibrariesList.get_symbol(dev_r.symbol_uuid)
-dev_led = api.lib_LibrariesList.get_device("LED_0603")
-sym_led = api.lib_LibrariesList.get_symbol(dev_led.symbol_uuid)
-
-r1 = api.sch_Document.place_device(dev_r, sym_r, "R1", x=0.0, y=0.0, value="1k")
-d1 = api.sch_Document.place_device(dev_led, sym_led, "D1", x=30.0, y=0.0)
-api.sch_Document.create_wire([r1.world_pin_position("2"), d1.world_pin_position("1")], net_name="LED_DRIVE")
-api.sch_Document.create_net_flag("VCC_3V3", *r1.world_pin_position("1").to_tuple(), flag_type="POWER")
-api.sch_Document.create_net_flag("GND", *d1.world_pin_position("2").to_tuple(), flag_type="GND")
-
-# Run ERC and ECO sync to PCB
-erc_report = api.sch_DRC.check(api.sch_Document, lib_registry=api.lib_LibrariesList, raise_on_error=True)
-api.bind_board(brd.uuid)
-api.pcb_Document.set_board_outline([(0, 0), (40, 0), (40, 30), (0, 30)], auto_close=True)
-api.sync_schematic_to_pcb(auto_place_missing=True)
-
-# Flush all active documents & libraries and save .epro archive
-api.sync_active_to_project()
-epro_path = api.dmt_Project.save_project("led_board.epro")
-```
-
-## CLI Usage
+在仓库根目录运行下面的命令。示例会在临时目录中生成一个 40 × 30 mm 的双器件工程，连接 R1 与 D1，并在顶层铺设一条 0.25 mm 宽的走线。
 
 ```powershell
-# Inspect declared interface catalog
+$demo = Join-Path $env:TEMP ("jlceda-" + [guid]::NewGuid())
+New-Item -ItemType Directory -Path $demo
+$example = Resolve-Path .\examples\led_board.py
+Push-Location $demo
+python $example
+jlceda inspect led_board.epro
+jlceda validate led_board.epro
+```
+
+预期看到 `LED_Board`、原理图 `Main` 和电路板 `MainPCB`。`validate` 应报告 ERC、DRC 均为 `PASSED`。接着导出制造文件并检查输出目录。
+
+```powershell
+jlceda export-mfg led_board.epro --board MainPCB --out .\mfg
+jlceda verify-mfg .\mfg
+Pop-Location
+Write-Output $demo
+```
+
+最后一行打印工程和 `mfg` 所在目录。示例用于验证流程，板上没有供电接口。`led_board.epro` 是 SDK 工程归档，交给桌面端前请参考[格式转换说明](docs/USAGE.md#工程格式与转换)。
+
+## 连接桌面客户端
+
+1. 下载上方的 `.eext` 文件。若打开的是仓库文件页，点击 **Download** 下载原文件。GitLab 用户也可从项目的 **Releases → v0.1.3** 获取安装包。
+2. 在嘉立创 EDA 专业版 2.2.0 或更高版本的扩展管理器导入插件，开启「允许外部交互」。
+3. 在已激活虚拟环境的终端运行 `jlceda serve --port 8765`，保持终端运行。
+4. 在客户端的 **jlceda Bridge** 菜单先点 **Check Local RPC Server**，再点 **Start Reverse Canvas Sync**。
+5. 在另一个已激活虚拟环境的终端运行 `jlceda live ping`，确认客户端响应。
+
+**首次同步请使用工程副本。** `jlceda live sync` 默认使用 `replace`，会先清理目标画布上的图元。详见[同步模式与故障排查](extension/easyeda-pro-bridge/README.md)。
+
+## 开发与验证
+
+```powershell
+python -m pip install pytest
+$env:PYTHONUTF8 = "1"
+python -m pytest -q
 jlceda catalog --domain pcb
-jlceda catalog --json
-
-# Verify live API bindings, signatures, and zero AST stubs
-jlceda verify-manifest --strict
-
-# Inspect, validate, check ERC/DRC, and export manufacturing files from an .epro project
-jlceda inspect project.epro
-jlceda erc project.epro
-jlceda drc project.epro --board MainPCB
-jlceda validate project.epro
-jlceda export-mfg project.epro --out ./mfg_out
-
-# Live EasyEDA Pro desktop bridge commands (requires extension/easyeda-pro-bridge v0.1.2)
-jlceda live ping --url http://127.0.0.1:8765
-jlceda live sync project.epro --mode replace --save
-jlceda live drc --domain all
-jlceda live export gerber --out ./Gerber.zip
+jlceda --help
+jlceda live --help
 ```
 
-## Live Desktop Proxy (`LiveEdaClient`) & Bridge Extension v0.1.2
-
-Install `extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.2.eext` inside EasyEDA Pro (`>=2.2.0`, tested with `4.1.128`) and start reverse sync to control the open desktop canvas from Python in canonical `mm` coordinates:
-
-```python
-from jlceda import LiveEdaClient
-
-with LiveEdaClient(base_url="http://127.0.0.1:8765", timeout=15.0) as client:
-    client.wait_for_connected(timeout=10.0)
-    print(client.ping())
-
-    # Sync a local .epro or EdaAPI project onto the open desktop project
-    sync_report = client.sync_project("led_board.epro", mode="replace", save_after_sync=True)
-    print(sync_report.model_dump())
-
-    # Run real client DRC and export fabrication Gerber ZIP
-    drc = client.pcb.check_drc(strict=True)
-    gerber = client.pcb.export_gerber("./mfg_out/Gerber.zip")
-```
-
-## Verification & Tests
-
-Run the full automated test suite and manifest checks:
-
-```powershell
-python -m pytest -v
-python -c "import jlceda; r = jlceda.eda.verify_manifest(strict=True); print(r)"
-jlceda verify-manifest --strict
-```
+桌面实机测试默认跳过。插件开发者可按[插件构建步骤](extension/easyeda-pro-bridge/README.md#从源码构建)运行 TypeScript 测试并重新打包。

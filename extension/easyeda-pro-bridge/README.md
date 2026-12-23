@@ -1,70 +1,104 @@
-# EasyEDA Pro Python RPC Bridge Extension (v0.1.3)
+# jlceda Python RPC Bridge v0.1.3
 
-将嘉立创EDA专业版客户端（已在 `>=2.2.0` 及本机 `4.1.128` 适配）与本地 `jlceda` Python `SYS_RpcServer`（默认 `http://127.0.0.1:8765`）双向连接：
-- **EasyEDA Pro → Python**：调用 `POST /rpc` 执行 `jlceda` JSON-RPC 2.0 方法
-- **Python → EasyEDA Pro 画布**：通过 `GET /canvas/poll` + `POST /canvas/result` 反向驱动桌面版 `eda.*` 接口
-- **官方类型与连接治理**：接入 `@jlceda/pro-api-types`，支持指数退避自动重连（`1s -> 2s -> 4s -> 8s -> 16s -> 30s`）、持久化 Bearer Token / URL 配置 UI、以及持久化连接状态提示
+插件将嘉立创 EDA 专业版桌面客户端与本机 Python 服务连接起来。客户端可以查询 Python 器件库，Python 脚本也可以通过插件读取和修改当前画布。
 
-## 1. 启动本地 Python RPC 服务
+## 安装与首次连接
 
-推荐使用 CLI 服务化命令启动：
+需要嘉立创 EDA 专业版 **2.2.0 或更高版本**，以及按[项目首页](../../README.md#安装)安装好的 Python 环境。直接安装插件无需 Node.js。
+
+1. 下载 [jlceda-python-bridge-0.1.3.eext](jlceda-python-bridge-0.1.3.eext)。在仓库文件页选择下载原文件，保留 `.eext` 后缀。
+2. 在客户端打开「设置 / 高级 → 扩展 → 扩展管理器 → 导入扩展」，选择安装包。在扩展详情中开启「允许外部交互」。
+3. 在已激活虚拟环境的终端启动服务。默认只监听本机，按 `Ctrl+C` 停止。
 
 ```powershell
 jlceda serve --port 8765
-# 若需要开启 Bearer Token 鉴权：
-jlceda serve --port 8765 --token your-secret-token
 ```
 
-## 2. 编译、测试并打包 `.eext`
+4. 在主页、原理图或 PCB 编辑器打开 **jlceda Bridge** 菜单。点击 **Check Local RPC Server** 验证客户端可以访问 Python 服务。
+5. 点击 **Start Reverse Canvas Sync**，让插件轮询 Python 下发的画布命令。另开一个已激活虚拟环境的终端执行以下命令。
 
 ```powershell
-cd extension/easyeda-pro-bridge
-npm.cmd install
+Invoke-RestMethod http://127.0.0.1:8765/health
+jlceda live ping --json
+```
+
+`/health` 返回 `ok: true` 说明 Python 服务在运行。`live ping` 还需要插件响应。可在 **Bridge Connection Status** 查看连接状态，完成操作后点 **Stop Reverse Canvas Sync** 停止轮询。
+
+## 端口与访问令牌
+
+使用自定义端口时，在 **Configure Bridge URL** 中填入服务根地址，例如 `http://127.0.0.1:8766`，不要附加 `/rpc`。若启用鉴权，在 **Configure Bridge Token** 中填写相同的令牌。插件会保存这些设置。
+
+以下示例假定已在两个终端中设置相同的 `JLCEDA_BRIDGE_TOKEN` 环境变量。先停止旧服务，再分别运行：
+
+```powershell
+# 服务终端会自动读取 JLCEDA_BRIDGE_TOKEN
+jlceda serve --port 8766
+```
+
+```powershell
+# 调用终端，其他 live 子命令也需要相同的参数
+jlceda live ping --url http://127.0.0.1:8766 --token $env:JLCEDA_BRIDGE_TOKEN
+```
+
+## 检查与导出
+
+下面的示例使用默认端口且未启用令牌。先在桌面客户端打开目标工程，使用 **Inspect Active Project & Document** 核对当前工程和文档。在对应编辑器内执行检查或导出。
+
+```powershell
+jlceda live drc --domain sch
+jlceda live drc --domain pcb
+jlceda live export gerber --out .\Gerber.zip
+jlceda live export sch-pdf --out .\schematic.pdf
+```
+
+也可从插件菜单选择 **Run Active Canvas DRC / ERC**。**Search jlceda Component Library** 可按名称、MPN 或 LCSC 编号查找器件。**Show Python Interface Catalog** 和 **Verify Manifest via Python** 用于检查 Python 接口。
+
+## 同步到桌面画布
+
+**这一步会修改桌面工程。先备份，在副本中试用。** 下方命令将本地工程写入当前桌面工程。把终端切换到 `led_board.epro` 所在目录，并再次核对客户端当前工程。
+
+```powershell
+jlceda live sync .\led_board.epro --mode upsert
+```
+
+- `upsert` 尝试按位号匹配器件，仍可能新增图元或替换板框。重复执行前检查已有图元。
+- `replace` 是默认模式，会先清理目标页或板上的图元，再写入新内容。
+- `--save` 让客户端在同步后保存文档。省略它仍会修改画布。首次建议在界面中核对后手动保存。
+
+## Python 连接示例
+
+```python
+from jlceda import LiveEdaClient
+
+with LiveEdaClient(base_url="http://127.0.0.1:8765", timeout=15.0) as client:
+    client.wait_for_connected(timeout=10.0)
+    print(client.ping())
+```
+
+插件通过 `POST /rpc` 调用 Python 方法。反方向由插件使用 `GET /canvas/poll` 领取指令，再用 `POST /canvas/result` 回传结果。
+
+## 故障排查
+
+| 现象 | 处理方法 |
+| --- | --- |
+| 找不到 `jlceda` | 在当前终端激活安装时创建的虚拟环境，执行 `python -m pip show jlceda-api` |
+| `/health` 连接失败 | 确认服务终端仍在运行，核对启动时显示的监听端口 |
+| 浏览器能访问服务，插件检查失败 | 核对「允许外部交互」与插件根地址，点击 **Reconnect Bridge Now** |
+| 返回 401 | 对照服务端、插件和命令行的令牌，修改后重新连接 |
+| 服务正常但 `live ping` 超时 | 启动反向同步，查看 **Bridge Connection Status**，确认插件和命令行访问同一服务 |
+
+## 从源码构建
+
+仅修改插件时需要 Node.js 与 npm。在仓库根目录运行。打包脚本会重写同版本的 `.eext` 文件。
+
+```powershell
+Set-Location .\extension\easyeda-pro-bridge
+npm.cmd ci
 npm.cmd run typecheck
 npm.cmd run build
 npm.cmd test
-python scripts/pack_eext.py
+python -X utf8 scripts/pack_eext.py
+python -m zipfile -t jlceda-python-bridge-0.1.3.eext
 ```
 
-产物：`extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.3.eext`
-
-## 3. 导入嘉立创EDA专业版并开启权限
-
-1. 打开嘉立创EDA专业版 → 「设置 / 高级 → 扩展 → 扩展管理器 → 导入扩展」
-2. 选择 `jlceda-python-bridge-0.1.3.eext`
-3. 在扩展详情中勾选 **允许外部交互**（`eda.sys_ClientUrl.request` 必需）
-4. 在顶部 `jlceda Bridge` 菜单（主页 / 原理图 / PCB 均已挂载）可使用以下动作：
-   - **Check Local RPC Server**：检测 `/health` 与 `/rpc` (`sys.get_version`) 连通性与鉴权状态
-   - **Bridge Connection Status**：查看当前连接状态、服务地址、掩码令牌、重连次数与错误详情
-   - **Reconnect Bridge Now**：重置退避计时并立即重连
-   - **Configure Bridge Token**：配置或清除 Bearer Token（通过 `eda.sys_Storage` 持久化）
-   - **Configure Bridge URL**：配置本地 RPC 服务地址
-   - **Start Reverse Canvas Sync**：开启反向画布同步轮询（支持断连自动重连与状态 Toast 更新）
-   - **Stop Reverse Canvas Sync**：停止反向画布同步并取消退避重连定时器
-   - **Verify Manifest via Python**：远端调用 `eda.verify_manifest`
-   - **Inspect Active Project & Document**：查看当前工程、文档类型、选中图元数及 Python 版本
-   - **Search jlceda Component Library**：检索本地 `jlceda` 器件库（支持名称 / MPN / LCSC 编号）
-   - **Run Active Canvas DRC / ERC**：在当前激活的原理图或 PCB 画布上执行规则检查
-   - **Show Python Interface Catalog**：按域统计并展示 Python 接口目录摘要
-
-## 4. Python 反向驱动画布示例
-
-```python
-import json, urllib.request
-
-def send_canvas(action, params=None, token=None):
-    headers = {"Content-Type": "application/json"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    req = urllib.request.Request(
-        "http://127.0.0.1:8765/canvas/enqueue",
-        data=json.dumps({"action": action, "params": params or {}}).encode("utf-8"),
-        headers=headers,
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=15) as r:
-        return json.loads(r.read().decode("utf-8"))
-
-print(send_canvas("toast", {"message": "Hello from Python!"}))
-print(send_canvas("get_project_info"))
-```
+安装包包含 `extension.json`、`dist/index.js` 和本说明文件。版本号取自 `extension.json`。

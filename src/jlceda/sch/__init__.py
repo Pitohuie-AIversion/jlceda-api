@@ -26,11 +26,21 @@ from jlceda.sch.primitives import (
     SCH_PrimitiveText,
     SCH_PrimitiveWire,
 )
+from jlceda.sch.spice import (
+    GroundTieMode,
+    SpiceExportOptions,
+    SpiceValidationIssue,
+    SpiceValidationReport,
+    export_spice_netlist,
+    normalize_spice_value,
+    validate_spice_netlist,
+)
 
 __all__ = [
     "ErcReport",
     "ErcSeverity",
     "ErcViolation",
+    "GroundTieMode",
     "NetEntry",
     "NetNode",
     "NetlistConflict",
@@ -53,4 +63,10 @@ __all__ = [
     "SCH_PrimitiveText",
     "SCH_PrimitiveWire",
     "SCH_SelectControl",
+    "SpiceExportOptions",
+    "SpiceValidationIssue",
+    "SpiceValidationReport",
+    "export_spice_netlist",
+    "normalize_spice_value",
+    "validate_spice_netlist",
 ]

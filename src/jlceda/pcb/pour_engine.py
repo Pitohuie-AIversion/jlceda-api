@@ -13,6 +13,7 @@ Pure-Python planar arrangement / half-edge face extraction engine supporting:
 
 from __future__ import annotations
 
+import bisect
 import math
 from collections.abc import Sequence
 from typing import Any
@@ -259,7 +260,7 @@ def _clean_ring(ring: Sequence[_Pt], eps: float) -> list[_Pt]:
         while i < n:
             a = next_pts[-1] if next_pts else pts[n - 1]
             b = pts[i]
-            c = pts[(i + 1) % n]
+            c = next_pts[0] if (i == n - 1 and next_pts) else pts[(i + 1) % n]
             if _dist_pt_pt(a, b) <= eps:
                 changed = True
                 i += 1
@@ -546,14 +547,11 @@ def _build_planar_graph(
 
     coords = pool.coords
     for _ in range(3):
-        # Check if any canonical vertex lands within snap_tol of another edge's interior
+        # 1) Check if any canonical vertex lands within snap_tol of another edge's interior
         sorted_edges = sorted(edge_set)
         edge_splits: dict[tuple[int, int], list[tuple[float, int]]] = {}
-        # Build sweep list for vertices sorted by x
         verts_by_x = sorted(range(len(coords)), key=lambda vid: coords[vid][0])
         vx_list = [coords[vid][0] for vid in verts_by_x]
-
-        import bisect
 
         for u, v in sorted_edges:
             pu = coords[u]
@@ -574,6 +572,50 @@ def _build_planar_graph(
                 d, t = _dist_pt_seg_with_t(p, pu, pv)
                 if d <= snap_tol and 0.0 < t < 1.0:
                     edge_splits.setdefault((u, v), []).append((t, vid))
+
+        # 2) Verify no two snapped edges still properly cross at an interior point
+        edge_meta = []
+        for u, v in sorted_edges:
+            ax, ay = coords[u]
+            bx, by = coords[v]
+            edge_meta.append(
+                (min(ax, bx), max(ax, bx), min(ay, by), max(ay, by), u, v, ax, ay, bx, by)
+            )
+        edge_meta.sort(key=lambda item: item[0])
+        n_em = len(edge_meta)
+        for i in range(n_em):
+            min_xi, max_xi, min_yi, max_yi, u1, v1, ax1, ay1, bx1, by1 = edge_meta[i]
+            ux = bx1 - ax1
+            uy = by1 - ay1
+            len1 = math.hypot(ux, uy)
+            if len1 <= 0.0:
+                continue
+            for j in range(i + 1, n_em):
+                min_xj, max_xj, min_yj, max_yj, u2, v2, ax2, ay2, bx2, by2 = edge_meta[j]
+                if min_xj > max_xi + snap_tol:
+                    break
+                if max_yj + snap_tol < min_yi or min_yj > max_yi + snap_tol:
+                    continue
+                if u1 == u2 or u1 == v2 or v1 == u2 or v1 == v2:
+                    continue
+                vx = bx2 - ax2
+                vy = by2 - ay2
+                len2 = math.hypot(vx, vy)
+                if len2 <= 0.0:
+                    continue
+                denom = ux * vy - uy * vx
+                if abs(denom) <= 1e-12 * len1 * len2:
+                    continue
+                wx = ax2 - ax1
+                wy = ay2 - ay1
+                t = (wx * vy - wy * vx) / denom
+                s = (wx * uy - wy * ux) / denom
+                if 1e-9 < t < 1.0 - 1e-9 and 1e-9 < s < 1.0 - 1e-9:
+                    ix = ax1 + t * ux
+                    iy = ay1 + t * uy
+                    new_vid = pool.get_or_add((ix, iy))
+                    edge_splits.setdefault((u1, v1), []).append((t, new_vid))
+                    edge_splits.setdefault((u2, v2), []).append((s, new_vid))
 
         if not edge_splits:
             break
@@ -829,7 +871,7 @@ def _reconstruct_faces_from_halfedges(
                     }
                 )
             else:
-                canon = _canonicalize_ring(cleaned, want_cw_or_ccw := False)
+                canon = _canonicalize_ring(cleaned, want_ccw=False)
                 simple_cw.append(
                     {
                         "pts": canon,
@@ -1139,7 +1181,8 @@ def _arc_to_stadium_polygon(
     cap_segs = max(4, _normalize_circle_segments(arc_segments) // 2)
     step_arc = math.radians(sweep_pos) / n_arc
     r_outer = (radius + half_width) / math.cos(0.5 * step_arc)
-    r_inner = max(1e-6, (radius - half_width) * math.cos(0.5 * step_arc))
+    r_inner = max(1e-6, radius - half_width)
+    r_cap = half_width / math.cos(0.5 * math.pi / cap_segs)
 
     pts: list[Point2D] = []
     # Outer arc from s_rad to e_rad (CCW)
@@ -1150,7 +1193,7 @@ def _arc_to_stadium_polygon(
     # End cap semicircle around p_end from e_rad to e_rad + pi (interior angles only)
     for k in range(1, cap_segs):
         ang = e_rad + math.pi * (k / cap_segs)
-        pts.append(Point2D(x=p_end.x + half_width * math.cos(ang), y=p_end.y + half_width * math.sin(ang)))
+        pts.append(Point2D(x=p_end.x + r_cap * math.cos(ang), y=p_end.y + r_cap * math.sin(ang)))
 
     # Inner arc from e_rad back to s_rad (CW along inner concave edge)
     for i in range(n_arc, -1, -1):
@@ -1160,7 +1203,7 @@ def _arc_to_stadium_polygon(
     # Start cap semicircle around p_start from s_rad + pi to s_rad + 2*pi
     for k in range(1, cap_segs):
         ang = s_rad + math.pi + math.pi * (k / cap_segs)
-        pts.append(Point2D(x=p_start.x + half_width * math.cos(ang), y=p_start.y + half_width * math.sin(ang)))
+        pts.append(Point2D(x=p_start.x + r_cap * math.cos(ang), y=p_start.y + r_cap * math.sin(ang)))
 
     cleaned = _clean_ring(_pts_from_point2d(pts), 1e-7)
     if not cleaned:
@@ -1579,8 +1622,18 @@ def clip_pour(
             warnings=warnings,
         )
 
-    # Precompute subject shapes for proximity filtering of thermal pads
+    # Precompute subject shapes & face geometry for proximity and pad-overlap filtering
     subject_shapes = [("polygon", sub_outer) for sub_outer, _ in clipped_subjects]
+    subject_face_data = [
+        (
+            sub_outer,
+            sub_holes,
+            (o_pts := _pts_from_point2d(sub_outer)),
+            [_pts_from_point2d(h) for h in sub_holes],
+            _ring_bbox(o_pts),
+        )
+        for sub_outer, sub_holes in clipped_subjects
+    ]
 
     # Step 2: Collect obstacles, thermal pads, and direct same-net anchors
     clip_polygons: list[list[Point2D]] = []
@@ -1592,6 +1645,14 @@ def clip_pour(
 
     def _shape_near_subject(shape: tuple[Any, ...], margin: float) -> bool:
         return any(distance_between_shapes(sub_s, shape) <= margin for sub_s in subject_shapes)
+
+    def _shape_overlaps_subject(shape: tuple[Any, ...]) -> bool:
+        return any(
+            _shape_intersects_face(
+                shape, sub_o, sub_h, o_pts, h_pts, o_bbox, tol=_CONNECTIVITY_TOL_MM
+            )
+            for sub_o, sub_h, o_pts, h_pts, o_bbox in subject_face_data
+        )
 
     def _process_pad(
         pad: PCB_PrimitivePad,
@@ -1633,7 +1694,7 @@ def clip_pour(
                 )
         else:
             if pour.thermal_relief:
-                if _shape_near_subject(p_shape, clr + 1e-3):
+                if _shape_overlaps_subject(p_shape):
                     thermal_pads.append((pad, w_pos, w_rot, label))
                     clip_polygons.append(
                         expand_primitive_to_polygon(

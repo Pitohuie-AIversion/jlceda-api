@@ -8,7 +8,6 @@ import platform
 import struct
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
 
 from jlceda.core.errors import ValidationError
 from jlceda.core.geometry import Point2D, rotate_point

@@ -463,70 +463,14 @@ class SCH_Netlist:
         lib_registry: LIB_LibrariesList | None = None,
     ) -> str:
         """Format NetlistData as a SPICE netlist string mapping GND/0 to reference node 0."""
-        if not isinstance(netlist, NetlistData):
-            raise ValidationError("netlist must be a NetlistData instance")
+        from jlceda.sch.spice import GroundTieMode, SpiceExportOptions, export_spice_netlist
 
-        def _spice_node(name: str) -> str:
-            cleaned = name.strip()
-            if cleaned.upper() in {"GND", "0"}:
-                return "0"
-            return cleaned.replace(" ", "_")
-
-        pin_net_map: dict[tuple[str, str], str] = {}
-        for net in netlist.nets:
-            s_node = _spice_node(net.net_name)
-            for node in net.nodes:
-                pin_net_map[(node.component_uuid, node.pin_number)] = s_node
-
-        lines: list[str] = [f"* {netlist.schematic_name}"]
-        emitted_models: set[str] = set()
-        card_lines: list[str] = []
-
-        for comp in netlist.components:
-            if comp.get("is_virtual", False):
-                continue
-
-            designator = str(comp["designator"])
-            comp_uuid = str(comp["uuid"])
-            pin_numbers = [str(p) for p in comp.get("pins", [])]
-            sim_model = None
-
-            if lib_registry is not None:
-                try:
-                    dev = lib_registry.get_device(str(comp["device_uuid"]))
-                    if dev.simulation_model_uuid:
-                        sim_model = lib_registry.get_simulation_model(dev.simulation_model_uuid)
-                        if sim_model.uuid not in emitted_models:
-                            emitted_models.add(sim_model.uuid)
-                            if sim_model.model_type == "IBIS":
-                                lines.append(f"* IBIS model omitted: {sim_model.name}")
-                            else:
-                                lines.append(sim_model.spice_text.strip())
-                except NotFoundError:
-                    sim_model = None
-
-            ordered_pins = (
-                list(sim_model.pin_order)
-                if sim_model is not None and sim_model.pin_order
-                else pin_numbers
-            )
-            node_tokens = [
-                pin_net_map.get((comp_uuid, pnum), f"NC_{designator}_{pnum}")
-                for pnum in ordered_pins
-            ]
-            value_or_name = str(comp.get("value") or comp.get("name") or "VAL").replace(" ", "_")
-
-            if sim_model is not None and sim_model.model_type == "SPICE_SUBCKT":
-                ref = designator if designator.upper().startswith("X") else f"X_{designator}"
-                card_lines.append(f"{ref} {' '.join(node_tokens)} {sim_model.name}")
-            elif sim_model is not None and sim_model.model_type == "SPICE_MODEL":
-                card_lines.append(f"{designator} {' '.join(node_tokens)} {sim_model.name}")
-            elif designator.upper().startswith(("R", "C", "L", "D")):
-                card_lines.append(f"{designator} {' '.join(node_tokens)} {value_or_name}")
-            else:
-                ref = designator if designator.upper().startswith("X") else f"X_{designator}"
-                card_lines.append(f"{ref} {' '.join(node_tokens)} {value_or_name}")
-
-        lines.extend(card_lines)
-        lines.append(".END")
-        return "\n".join(lines) + "\n"
+        return export_spice_netlist(
+            netlist,
+            lib_registry=lib_registry,
+            options=SpiceExportOptions(
+                ground_mode=GroundTieMode.STRICT,
+                normalize_values=True,
+                emit_default_models=False,
+            ),
+        )

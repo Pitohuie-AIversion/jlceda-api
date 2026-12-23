@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import http.client
 import json
+import urllib.request
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
 
 import pytest
 from pydantic import ValidationError as PydanticValidationError
@@ -166,9 +169,11 @@ def test_http_canvas_transport_validation_and_roundtrip_with_stub() -> None:
 
     with LiveDesktopStub(token="tok-abc") as stub:
         unauth = HttpCanvasTransport(stub.url, token="wrong-token")
-        with pytest.raises(BridgeError) as unauth_exc:
-            unauth.execute("ping")
-        assert unauth_exc.value.code == "BRIDGE_UNAUTHORIZED"
+        for size in (0, 1024, 65536):
+            with pytest.raises(BridgeError) as unauth_exc:
+                unauth.execute("ping", {"data": "a" * size})
+            assert unauth_exc.value.code == "BRIDGE_UNAUTHORIZED"
+        assert not stub.executed_actions
 
         tr = HttpCanvasTransport(stub.url, token="tok-abc", default_timeout=5.0)
         health = tr.health()
@@ -255,12 +260,9 @@ def test_http_canvas_transport_timeouts_and_malformed_responses() -> None:
                 self.end_headers()
                 self.wfile.write(body)
             elif action == "hang":
+                # Hold the connection past the deadline. The client has disconnected
+                # by then, so writing a late response would just reset the test socket.
                 time.sleep(0.5)
-                body = b'{"ok": true, "result": null}'
-                self.send_response(200)
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
 
     mock_srv = ThreadingHTTPServer(("127.0.0.1", 0), _MockHandler)
     mock_thread = threading.Thread(target=mock_srv.serve_forever, daemon=True)
@@ -321,3 +323,24 @@ def test_rpc_server_canvas_transport_roundtrip_and_errors() -> None:
         with pytest.raises(BridgeError) as timeout_exc:
             silent_tr.execute("ping")
         assert timeout_exc.value.code == "BRIDGE_TIMEOUT"
+
+
+def test_http_canvas_transport_wraps_os_and_http_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    transport = HttpCanvasTransport(base_url="http://127.0.0.1:8765", default_timeout=2.0)
+
+    def _raise_abort(*args: Any, **kwargs: Any) -> Any:
+        raise ConnectionAbortedError(10053, "An established connection was aborted")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_abort)
+    with pytest.raises(BridgeError, match="Bridge connection error"):
+        transport.health()
+
+    def _raise_disconnected(*args: Any, **kwargs: Any) -> Any:
+        raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _raise_disconnected)
+    with pytest.raises(BridgeError, match="Bridge connection error") as caught:
+        transport.execute("ping")
+    assert caught.value.details["action"] == "ping"
+    assert caught.value.details["path"] == "/canvas/enqueue"
+    assert isinstance(caught.value.__cause__, http.client.RemoteDisconnected)

@@ -1,6 +1,6 @@
 # 工程操作指南
 
-[返回首页](../README.md) · [插件连接指南](../extension/easyeda-pro-bridge/README.md) · [接口目录](INTERFACE_CATALOG.md)
+[返回首页](../README.md) · [AI 接入](MCP_AI_GUIDE.md) · [插件连接指南](../extension/easyeda-pro-bridge/README.md) · [接口目录](INTERFACE_CATALOG.md)
 
 以下命令在已安装 `jlceda` 的 PowerShell 中执行。可以使用[首页示例](../README.md#创建并检查-led-工程)生成的文件。若已退出示例目录，在同一终端执行 `Set-Location $demo`。处理自己的项目时，将文件名和板名替换为实际值，保留原始工程备份。
 
@@ -16,10 +16,12 @@ jlceda inspect .\led_board.epro --json
 | --- | --- |
 | `.epro` | 可能是 SDK 归档（`jlceda_epro`）或原生 V2 文件，先用 `inspect` 判断 |
 | `.epro2` | 原生 V3 归档 |
-| `.eprj2` | 读取 SQLite 工程，转换时另存为归档 |
+| `.eprj2` | 读取含明文设计表的 SQLite 工程，转换时另存为归档 |
 | `.eprj3` | 传入工程目录路径 |
 
 ## 工程格式与转换
+
+`.eprj2` 和 `.eprj3` 只支持导入。如果 `.eprj2` 只有 V3 的 `history_data` 快照，读取会返回 `OPAQUE_V3_HISTORY_DATA`。先在桌面客户端导出原生 V3 `.epro2`、原生 V2 `.epro` 或 `.eprj3` 目录。
 
 同一扩展名可能对应不同格式。向桌面端交付时显式指定目标格式并使用新文件名。`--no-overwrite` 可防止覆盖已有输出。
 
@@ -40,7 +42,7 @@ jlceda validate led_board.epro --json
 ```
 
 - **ERC** 检查原理图电气连接。出现引脚错误时，根据位号和引脚号检查导线端点、电源标记与网络名。
-- **DRC** 检查 PCB。若出现 `DRC007`，查看报告中未布线的网络和两端焊盘。原理图同步到 PCB 后仍需布线。
+- **DRC** 检查 PCB。`DRC006` 表示铜、焊盘或铺铜与禁布区或开槽相交，`CUTOUT` 贯穿所有铜层。若出现 `DRC007`，查看报告中未布线的网络和两端焊盘。原理图同步到 PCB 后仍需布线。
 - **validate** 汇总工程检查结果。自动化脚本可在命令结束后检查 `$LASTEXITCODE`，遇到非零值先处理错误。
 
 ## 导出与检查制造文件
@@ -62,7 +64,7 @@ jlceda verify-mfg .\mfg-check --min-aperture 0.08 --min-drill 0.15 --json
 
 ## 自动布线、拼板与成本估算
 
-下面四个命令各自读取原工程，输出到不同文件。若要对布线结果拼板，请先对 `routed.epro` 执行 DRC，再把拼板命令的输入换成该文件。
+下面的布线、拼板、STEP 导出和估价命令各自读取原工程，输出到不同文件。若要对布线结果拼板，请先对 `routed.epro` 执行 DRC，再把拼板命令的输入换成该文件。
 
 ```powershell
 jlceda autoroute led_board.epro --out routed.epro

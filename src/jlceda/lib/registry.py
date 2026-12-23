@@ -9,7 +9,7 @@ from pydantic import ValidationError as PydanticValidationError
 
 from jlceda.core.errors import ConflictError, NotFoundError, ValidationError
 from jlceda.core.geometry import BBox
-from jlceda.core.validation import require_non_empty_str
+from jlceda.core.validation import require_non_empty_str, require_uuid
 from jlceda.lib.models import (
     LIB_Classification,
     LIB_Device,
@@ -773,6 +773,40 @@ class LIB_LibrariesList:
     def get_device(self, uuid_or_name: str) -> LIB_Device:
         """Look up a registered device by UUID or name."""
         return self._lookup(self._devices, uuid_or_name, "Device")
+
+    def standard_part_for_value(self, uuid_or_name: str, value: str | None) -> LIB_Device:
+        """Resolve a built-in passive value without reusing a mismatched supplier code."""
+        device = self.get_device(uuid_or_name)
+        if value is None or not device.uuid.startswith("std-dev-") or device.classification not in (
+            LIB_Classification.RESISTOR, LIB_Classification.CAPACITOR, LIB_Classification.INDUCTOR,
+        ):
+            return device
+
+        nominal = require_non_empty_str(value, "value").strip()
+        # Preserve SI prefix case (m and M differ), except common resistor notation K.
+        if device.classification == LIB_Classification.RESISTOR:
+            nominal = nominal.removesuffix("Ω").strip().replace("K", "k")
+        if nominal == device.attributes.get("value"):
+            return device
+        variant_name = f"{device.name} ({nominal})"
+        for existing in self._devices.values():
+            if existing.name == variant_name:
+                return existing
+
+        # Additional package/value combinations in the bundled offline catalog.
+        part = {
+            ("R_0603", "100"): "C22775",
+            ("R_0603", "1k"): "C21190",
+            ("R_0603", "4.7k"): "C25900",
+            ("C_0805", "10uF"): "C19702",
+        }.get((device.name, nominal))
+        variant = device.model_copy(deep=True)
+        variant.uuid = require_uuid()
+        variant.name = variant_name
+        variant.attributes["value"] = nominal
+        variant.lcsc_part = part
+        variant.mpn = None
+        return self.register_device(variant)
 
     def get_symbol(self, uuid_or_name: str) -> LIB_Symbol:
         """Look up a registered symbol by UUID or name."""

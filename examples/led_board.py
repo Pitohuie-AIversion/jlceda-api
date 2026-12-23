@@ -19,7 +19,7 @@ def main() -> None:
 
     lib = api.lib_LibrariesList
     doc = api.sch_Document
-    resistor = lib.get_device("R_0603")
+    resistor = lib.standard_part_for_value("R_0603", "1k")
     led = lib.get_device("LED_0603")
     r1 = doc.place_device(
         resistor, lib.get_symbol(resistor.symbol_uuid), "R1", x=0, y=0, value="1k"

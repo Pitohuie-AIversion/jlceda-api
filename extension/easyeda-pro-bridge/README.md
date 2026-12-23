@@ -1,4 +1,4 @@
-# jlceda Python RPC Bridge v0.1.3
+# jlceda Python RPC Bridge v0.1.4
 
 插件将嘉立创 EDA 专业版桌面客户端与本机 Python 服务连接起来。客户端可以查询 Python 器件库，Python 脚本也可以通过插件读取和修改当前画布。
 
@@ -6,7 +6,7 @@
 
 需要嘉立创 EDA 专业版 **2.2.0 或更高版本**，以及按[项目首页](../../README.md#安装)安装好的 Python 环境。直接安装插件无需 Node.js。
 
-1. 下载 [jlceda-python-bridge-0.1.3.eext](jlceda-python-bridge-0.1.3.eext)。在仓库文件页选择下载原文件，保留 `.eext` 后缀。
+1. 下载 [jlceda-python-bridge-0.1.4.eext](jlceda-python-bridge-0.1.4.eext)。在仓库文件页选择下载原文件，保留 `.eext` 后缀。
 2. 在客户端打开「设置 / 高级 → 扩展 → 扩展管理器 → 导入扩展」，选择安装包。在扩展详情中开启「允许外部交互」。
 3. 在已激活虚拟环境的终端启动服务。默认只监听本机，按 `Ctrl+C` 停止。
 
@@ -98,7 +98,7 @@ npm.cmd run typecheck
 npm.cmd run build
 npm.cmd test
 python -X utf8 scripts/pack_eext.py
-python -m zipfile -t jlceda-python-bridge-0.1.3.eext
+python -m zipfile -t jlceda-python-bridge-0.1.4.eext
 ```
 
 安装包包含 `extension.json`、`dist/index.js` 和本说明文件。版本号取自 `extension.json`。

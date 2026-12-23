@@ -253,3 +253,55 @@ def test_drc004_flags_unclipped_pour_overlapping_foreign_pad() -> None:
     drc004 = [v for v in rep.violations if v.rule_id == "DRC004"]
     assert len(drc004) == 1
     assert "overlaps foreign copper" in drc004[0].message
+
+
+def test_drc006_flags_track_and_pour_intersecting_cutout_region() -> None:
+    board = PCB_Document(name="CutoutDrcBoard", copper_layers=2)
+    board.set_board_outline([(0, 0), (40, 0), (40, 30), (0, 30)], auto_close=True)
+    board.create_region(
+        [(15, 10), (25, 10), (25, 20), (15, 20)],
+        region_type="CUTOUT",
+        layer=PCB_LayerId.BOARD_OUTLINE,
+    )
+
+    # Clear track outside cutout passes DRC006
+    clear_trk = board.create_track((4, 5), (36, 5), width=0.25, layer=PCB_LayerId.TOP_LAYER, net_name="OK")
+    rep_ok = PCB_DRC().check(board, rules=DrcRules(check_unrouted=False))
+    assert not any(v.rule_id == "DRC006" for v in rep_ok.violations)
+
+    # Track crossing cutout triggers DRC006
+    bad_trk = board.create_track((10, 15), (30, 15), width=0.25, layer=PCB_LayerId.BOTTOM_LAYER, net_name="BAD")
+    rep_trk = PCB_DRC().check(board, rules=DrcRules(check_unrouted=False))
+    cutout_hits = [v for v in rep_trk.violations if v.rule_id == "DRC006" and "CUTOUT" in v.message]
+    assert len(cutout_hits) == 1
+    assert bad_trk.uuid in cutout_hits[0].primitive_uuids
+    board.delete_primitive(bad_trk.uuid)
+    board.delete_primitive(clear_trk.uuid)
+
+    # Copper pour covering cutout triggers DRC006
+    bad_pour = board.create_pour(
+        [(12, 8), (28, 8), (28, 22), (12, 22)],
+        net_name="GND",
+        layer=PCB_LayerId.TOP_LAYER,
+    )
+    rep_pour = PCB_DRC().check(board, rules=DrcRules(check_unrouted=False))
+    pour_hits = [v for v in rep_pour.violations if v.rule_id == "DRC006" and "CUTOUT" in v.message]
+    assert len(pour_hits) == 1
+    assert bad_pour.uuid in pour_hits[0].primitive_uuids
+
+
+def test_cutout_affects_internal_copper_but_layer_keepout_does_not() -> None:
+    board = PCB_Document(name="InternalCopper", copper_layers=4)
+    board.set_board_outline([(0, 0), (40, 0), (40, 30), (0, 30)], auto_close=True)
+    points = [(10, 10), (30, 10), (30, 20), (10, 20)]
+    board.create_region(points, region_type="KEEPOUT", layer=1)
+    cutout = board.create_region(points, region_type="CUTOUT", layer=PCB_LayerId.BOARD_OUTLINE)
+    via = board.create_via(17, 14, diameter=0.6, drill_diameter=0.3, net_name="N", start_layer=15, end_layer=16)
+    pad = board.create_pad(
+        PCB_PrimitivePad(pad_number="P", pad_type=PadType.SMD, layer=2, x=20, y=13, width=1, height=1)
+    )
+    hits = [v for v in PCB_DRC().check(board).violations if v.rule_id == "DRC006"]
+    assert len(hits) == 2
+    assert {tuple(v.primitive_uuids) for v in hits} == {(via.uuid, cutout.uuid), (pad.uuid, cutout.uuid)}
+    disabled = PCB_DRC().check(board, rules=DrcRules(check_keepout=False))
+    assert not any(v.rule_id == "DRC006" for v in disabled.violations)

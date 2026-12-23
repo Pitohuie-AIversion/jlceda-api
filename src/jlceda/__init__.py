@@ -37,6 +37,7 @@ __all__ = [
     "INTERFACE_CATALOG",
     "JlcBaseModel",
     "JlcEdaError",
+    "JlcEdaMcpServer",
     "LiveEdaClient",
     "NotFoundError",
     "Point2D",
@@ -51,3 +52,12 @@ __all__ = [
     "get_interface_catalog",
     "verify_manifest",
 ]
+
+
+def __getattr__(name: str):
+    # Avoid importing the server twice when launched with python -m jlceda.mcp_server.
+    if name == "JlcEdaMcpServer":
+        from jlceda.mcp_server import JlcEdaMcpServer
+
+        return JlcEdaMcpServer
+    raise AttributeError(name)

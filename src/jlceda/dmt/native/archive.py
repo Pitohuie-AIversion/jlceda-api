@@ -1720,6 +1720,8 @@ def _write_native_epro_v2(
         if isinstance(native_meta.get("project_json_extra"), dict)
         else {}
     )
+    if not config_out.get("projectUuid") and not extra_pj.get("uuid"):
+        config_out["projectUuid"] = project_info.uuid
     project_json: dict[str, Any] = {
         **extra_pj,
         "config": config_out,
@@ -2105,6 +2107,7 @@ def _write_native_epro2(
     )
     project2_json: dict[str, Any] = {
         **saved_p2,
+        "uuid": saved_p2.get("uuid") or project_info.uuid,
         "title": project_info.name,
         "cbb_project": bool(saved_p2.get("cbb_project", False)),
         "editorVersion": str(saved_p2.get("editorVersion") or "4.1.128"),

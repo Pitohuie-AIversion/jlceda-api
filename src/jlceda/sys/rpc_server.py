@@ -286,7 +286,7 @@ class SYS_RpcServer:
                         self._send_json(400, {"ok": False, "error": "Invalid Content-Length"})
                         return None
                     if content_len < 0 or content_len > owner._max_body_bytes:
-                        self._send_json(413, {"ok": False, "error": "Payload too large"})
+                        self._reject_post(413, "Payload too large")
                         return None
                     raw_bytes = self.rfile.read(content_len) if content_len > 0 else b""
                 try:
@@ -294,11 +294,6 @@ class SYS_RpcServer:
                 except UnicodeDecodeError:
                     self._send_json(400, {"ok": False, "error": "Request body must be UTF-8"})
                     return None
-                if not text and self.command == "POST":
-                    print(
-                        f"[jlceda-rpc] empty POST {self.path} headers={dict(self.headers)}",
-                        flush=True,
-                    )
                 return text
 
             def do_OPTIONS(self) -> None:  # noqa: N802
@@ -346,13 +341,32 @@ class SYS_RpcServer:
 
                 self._send_json(404, {"ok": False, "error": "Not found"})
 
+            def _reject_post(self, status: int, message: str) -> None:
+                self._send_json(status, {"ok": False, "error": message})
+                # Closing with unread POST bytes can reset the socket on Windows and
+                # hide the HTTP status. Discard bytes without parsing or dispatching them.
+                try:
+                    remaining = min(int(self.headers.get("Content-Length", "0")), owner.max_body_bytes)
+                    deadline = time.monotonic() + 0.25
+                    while remaining > 0:
+                        timeout = deadline - time.monotonic()
+                        if timeout <= 0:
+                            break
+                        self.connection.settimeout(timeout)
+                        chunk = self.rfile.read1(min(remaining, 65536))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except (ValueError, OSError):
+                    return
+
             def do_POST(self) -> None:  # noqa: N802
                 path = urlsplit(self.path).path.rstrip("/")
                 if path not in ("/rpc", "/canvas/enqueue", "/canvas/result"):
-                    self._send_json(404, {"ok": False, "error": "Not found"})
+                    self._reject_post(404, "Not found")
                     return
                 if not self._authorized():
-                    self._send_json(401, {"ok": False, "error": "Unauthorized"})
+                    self._reject_post(401, "Unauthorized")
                     return
                 raw_text = self._read_utf8_body()
                 if raw_text is None:

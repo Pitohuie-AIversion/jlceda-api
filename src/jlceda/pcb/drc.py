@@ -213,7 +213,7 @@ class PCB_DRC:
         copper_items: list[dict[str, Any]] = []
         pours: list[PCB_PrimitivePour] = []
         holes: list[dict[str, Any]] = []
-        keepouts: list[PCB_PrimitiveRegion] = []
+        restricted_regions: list[PCB_PrimitiveRegion] = []
         silk_items: list[dict[str, Any]] = []
         all_copper_layers = set(board.layer_stack.active_copper_layer_ids())
 
@@ -484,8 +484,8 @@ class PCB_DRC:
                         )
 
             elif isinstance(prim, PCB_PrimitiveRegion):
-                if prim.region_type == "KEEPOUT":
-                    keepouts.append(prim)
+                if prim.region_type in ("KEEPOUT", "CUTOUT"):
+                    restricted_regions.append(prim)
 
             elif isinstance(prim, PCB_PrimitiveText):
                 if prim.layer in (int(PCB_LayerId.TOP_SILK), int(PCB_LayerId.BOTTOM_SILK)):
@@ -612,31 +612,32 @@ class PCB_DRC:
                         )
                     )
 
-        # DRC006: Copper or component pad intersecting a KEEPOUT region
-        if active_rules.check_keepout and keepouts:
-            for region in keepouts:
-                if region.layer in (
+        # DRC006: Copper or component pad intersecting a KEEPOUT or CUTOUT region
+        if active_rules.check_keepout:
+            for region in restricted_regions:
+                # A physical cutout crosses the entire stack, regardless of its drawing layer.
+                if region.region_type == "CUTOUT" or region.layer in (
                     int(PCB_LayerId.KEEPOUT),
                     int(PCB_LayerId.MULTI_LAYER),
                 ):
-                    ko_layers = all_copper_layers
+                    region_layers = all_copper_layers
                 elif board.layer_stack.is_copper_layer(region.layer):
-                    ko_layers = {region.layer}
+                    region_layers = {region.layer}
                 else:
-                    ko_layers = set()
+                    region_layers = set()
 
-                ko_shape = ("polygon", region.points)
+                region_shape = ("polygon", region.points)
                 for item in copper_items:
-                    shared = item["layers"] & ko_layers
+                    shared = item["layers"] & region_layers
                     if not shared:
                         continue
-                    if distance_between_shapes(item["shape"], ko_shape) <= _EPS:
+                    if distance_between_shapes(item["shape"], region_shape) <= _EPS:
                         violations.append(
                             DrcViolation(
                                 rule_id="DRC006",
                                 severity=DrcSeverity.ERROR,
                                 message=(
-                                    f"{item['label']} intersects KEEPOUT region ({region.uuid[:8]})"
+                                    f"{item['label']} intersects {region.region_type} region ({region.uuid[:8]})"
                                 ),
                                 layer=min(shared),
                                 net_name=item["net_name"],
@@ -645,15 +646,15 @@ class PCB_DRC:
                             )
                         )
                 for pour in pours:
-                    if pour.layer not in ko_layers:
+                    if pour.layer not in region_layers:
                         continue
-                    if distance_between_shapes(("polygon", pour.points), ko_shape) <= _EPS:
+                    if distance_between_shapes(("polygon", pour.points), region_shape) <= _EPS:
                         violations.append(
                             DrcViolation(
                                 rule_id="DRC006",
                                 severity=DrcSeverity.ERROR,
                                 message=(
-                                    f"Copper pour ({pour.net_name}) intersects KEEPOUT region "
+                                    f"Copper pour ({pour.net_name}) intersects {region.region_type} region "
                                     f"({region.uuid[:8]})"
                                 ),
                                 layer=pour.layer,

@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import csv
-import io
 import json
 import signal
 import sys
@@ -16,6 +14,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from jlceda._project_io import extract_project_bom_rows, load_project_bundle, project_summary
 from jlceda.catalog import get_interface_catalog, verify_manifest
 from jlceda.core.errors import JlcEdaError
 from jlceda.dmt.models import DMT_Board, DMT_ProjectInfo
@@ -39,7 +38,6 @@ from jlceda.pcb.panelize import PanelConfig, PanelSeparationMode, panelize_board
 from jlceda.pcb.step_export import StepExportOptions, export_board_step
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.erc import ErcReport, SCH_DRC
-from jlceda.sch.manufacture import SCH_ManufactureData
 from jlceda.sys.rpc_server import SYS_RpcServer
 
 app = typer.Typer(
@@ -79,41 +77,14 @@ def _emit_json(payload: Any) -> None:
 def _load_project_bundle(
     epro_path: Path,
 ) -> tuple[DMT_Project, DMT_ProjectInfo, LIB_LibrariesList, list[SCH_Document], list[PCB_Document]]:
-    project = DMT_Project()
     try:
-        project_info = project.open_project(epro_path)
-        lib_registry = LIB_LibrariesList(include_standard_parts=True)
-        if project_info.libraries:
-            lib_registry.import_library(project_info.libraries, overwrite=True)
-
-        sch_docs: list[SCH_Document] = []
-        for sch in project_info.schematics:
-            for page in sch.pages:
-                if page.document_data:
-                    sch_docs.append(SCH_Document.from_dict(page.document_data))
-                else:
-                    sch_docs.append(
-                        SCH_Document(
-                            doc_uuid=page.uuid,
-                            name=page.name,
-                            sheet_number=page.sheet_number,
-                        )
-                    )
-
-        pcb_docs: list[PCB_Document] = []
-        for brd in project_info.boards:
-            if brd.document_data:
-                pcb_docs.append(PCB_Document.from_dict(brd.document_data))
-            else:
-                pcb_docs.append(PCB_Document(doc_uuid=brd.uuid, name=brd.name))
+        return load_project_bundle(epro_path)
     except JlcEdaError as exc:
         _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
         raise typer.Exit(code=1) from exc
     except OSError as exc:
         _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
         raise typer.Exit(code=1) from exc
-
-    return project, project_info, lib_registry, sch_docs, pcb_docs
 
 
 def _select_board(
@@ -236,48 +207,7 @@ def cmd_inspect(
         _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
         raise typer.Exit(code=1) from exc
 
-    raw_warnings = project_info.native_metadata.get("warnings")
-    native_warnings_count = len(raw_warnings) if isinstance(raw_warnings, list) else 0
-
-    summary = {
-        "uuid": project_info.uuid,
-        "name": project_info.name,
-        "description": project_info.description,
-        "unit": project_info.unit.value,
-        "version": project_info.version,
-        "format": detected_format.value,
-        "native_warnings_count": native_warnings_count,
-        "folders": [{"uuid": f.uuid, "name": f.name} for f in project_info.folders],
-        "schematics": [
-            {
-                "uuid": sch.uuid,
-                "name": sch.name,
-                "pages": [
-                    {
-                        "uuid": page.uuid,
-                        "name": page.name,
-                        "sheet_number": page.sheet_number,
-                    }
-                    for page in sch.pages
-                ],
-            }
-            for sch in project_info.schematics
-        ],
-        "boards": [
-            {
-                "uuid": brd.uuid,
-                "name": brd.name,
-                "schematic_uuid": brd.schematic_uuid,
-                "copper_layers": pcb_docs[idx].copper_layers,
-                "primitives": len(pcb_docs[idx].list_primitives()),
-                "nets": len(pcb_docs[idx].list_nets()),
-            }
-            for idx, brd in enumerate(project_info.boards)
-        ],
-        "schematic_page_count": len(sch_docs),
-        "board_count": len(pcb_docs),
-        "library_devices": len(lib_registry.search(limit=10000)),
-    }
+    summary = project_summary(detected_format, project_info, lib_registry, sch_docs, pcb_docs)
     if as_json:
         _emit_json(summary)
         return
@@ -627,29 +557,6 @@ def cmd_verify_mfg(
         raise typer.Exit(code=1)
 
 
-def _extract_project_bom_rows(
-    sch_docs: list[SCH_Document],
-    pcb_docs: list[PCB_Document],
-    lib_registry: LIB_LibrariesList,
-) -> list[dict[str, Any]]:
-    if sch_docs:
-        sch_rows = SCH_ManufactureData().extract_bom(sch_docs, lib_registry=lib_registry)
-        if sch_rows:
-            return sch_rows
-
-    if pcb_docs:
-        pcb_rows: list[dict[str, Any]] = []
-        mfg = PCB_ManufactureData()
-        for pcb_doc in pcb_docs:
-            csv_text = mfg.export_bom_csv(pcb_doc)
-            reader = csv.DictReader(io.StringIO(csv_text))
-            for row in reader:
-                pcb_rows.append(dict(row))
-        return pcb_rows
-
-    return []
-
-
 @app.command("autoroute")
 def cmd_autoroute(
     epro_path: Path = typer.Argument(..., help="Path to source project archive."),
@@ -879,7 +786,7 @@ def cmd_quote_bom(
     _, project_info, lib_registry, sch_docs, pcb_docs = _load_project_bundle(epro_path)
 
     try:
-        bom_rows = _extract_project_bom_rows(sch_docs, pcb_docs, lib_registry)
+        bom_rows = extract_project_bom_rows(sch_docs, pcb_docs, lib_registry)
         client = LcscPricingClient()
         report = client.quote_bom(bom_rows, boards_qty=qty)
         saved_csv: str | None = None
@@ -1406,6 +1313,44 @@ def cmd_serve(
     else:
         _console().print(f"jlceda RPC bridge stopped ({bound_url}).")
         sys.stdout.flush()
+
+
+@app.command("mcp")
+def cmd_mcp(
+    bridge_url: str = typer.Option(
+        "http://127.0.0.1:8765",
+        "--bridge-url",
+        help="Default local EasyEDA Pro RPC bridge URL for jlceda_live_desktop.",
+    ),
+    token: str | None = typer.Option(
+        None,
+        "--token",
+        "-t",
+        envvar="JLCEDA_BRIDGE_TOKEN",
+        help="Optional Bearer token for the desktop RPC bridge.",
+    ),
+    print_config: bool = typer.Option(
+        False, "--print-config", help="Print mcpServers JSON for this interpreter and exit."
+    ),
+    list_tools: bool = typer.Option(
+        False,
+        "--list-tools",
+        help="Print available MCP tool schemas as JSON and exit without starting stdio.",
+    ),
+) -> None:
+    """Start the pure-Python standard MCP JSON-RPC 2.0 server over stdio."""
+    from jlceda.mcp_server import JlcEdaMcpServer
+
+    try:
+        server = JlcEdaMcpServer(bridge_url=bridge_url, token=token)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    if list_tools and print_config:
+        raise typer.BadParameter("Choose either --list-tools or --print-config.")
+    if list_tools or print_config:
+        _emit_json(server.list_tools() if list_tools else server.client_config())
+        return
+    server.run_stdio()
 
 
 if __name__ == "__main__":

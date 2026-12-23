@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -265,6 +266,14 @@ class HttpCanvasTransport(LiveTransport):
                 details["action"] = action
             raise BridgeError(
                 f"Failed to connect to bridge at {url}: {exc.reason}",
+                details=details,
+            ) from exc
+        except (http.client.HTTPException, OSError) as exc:
+            details = {"url": url, "path": path, "error": str(exc)}
+            if action is not None:
+                details["action"] = action
+            raise BridgeError(
+                f"Bridge connection error on {path}: {exc}",
                 details=details,
             ) from exc
 

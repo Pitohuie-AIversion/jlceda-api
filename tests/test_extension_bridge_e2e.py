@@ -1,4 +1,4 @@
-"""Cross-stack E2E tests bridging Python `SYS_RpcServer` and EasyEDA Pro extension v0.1.3."""
+"""Cross-stack E2E tests bridging Python `SYS_RpcServer` and EasyEDA Pro extension v0.1.4."""
 
 from __future__ import annotations
 
@@ -172,7 +172,7 @@ def test_extension_manifest_bundle_ts_tests_and_eext_package() -> None:
         pytest.skip("Node.js not available in PATH")
 
     manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    assert manifest["version"] == "0.1.3"
+    assert manifest["version"] == "0.1.4"
     seen_ids: set[str] = set()
     register_fns: set[str] = set()
     for env in ("home", "sch", "pcb"):

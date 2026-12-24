@@ -25,7 +25,7 @@ def test_environment_and_file_manager(tmp_path: Path) -> None:
     env = SYS_Environment(workspace_root=ws, mode="headless")
     assert env.is_headless()
     assert env.get_workspace_root() == ws.resolve()
-    assert env.get_version() == "0.1.0"
+    assert env.get_version() == "0.1.5"
     assert env.get_api_level() == "2.2"
     assert env.get_platform()["mode"] == "headless"
 

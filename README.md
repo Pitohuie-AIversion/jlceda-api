@@ -4,7 +4,7 @@
 
 ## 用 AI 生成第一块板
 
-1. **Windows x64 便携版**用户完整解压 `jlceda-0.1.0-windows-x64.zip`，双击 `MCP-Config.cmd`，无需安装 Python。**Python 版**用户按下方步骤安装后运行 `jlceda mcp --print-config`。
+1. **Windows x64 便携版**用户完整解压 `jlceda-0.1.5-windows-x64.zip`，双击 `MCP-Config.cmd`，无需安装 Python。**Python 版**用户按下方步骤安装后运行 `jlceda mcp --print-config`。
 2. 将生成的 `jlceda` 配置合并到 AI 客户端的本地 stdio 服务列表，刷新或重启。已有的其他服务请保留。
 3. 对 AI 说「用 jlceda_verify_manifest 检查接口，再查 LED_0603 和 R_0603 的引脚」。看到 `190/190` 和器件引脚后，按[示例生成并检查 LED 板](docs/MCP_AI_GUIDE.md#3-生成第一块板)。
 
@@ -17,14 +17,14 @@
 | 跑通第一个工程 | [安装](#安装)后运行 [LED 示例](examples/led_board.py) |
 | 检查已有工程、转换格式或导出生产资料 | [工程操作指南](docs/USAGE.md) |
 | 自动布线、拼板、导出 STEP 或估算 BOM 成本 | [PCB 操作示例](docs/USAGE.md#自动布线拼板与成本估算) |
-| 连接桌面客户端 | [下载插件 v0.1.4](extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.4.eext) · [安装、连接与排错](extension/easyeda-pro-bridge/README.md) |
+| 连接桌面客户端 | [下载插件 v0.1.5](extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.5.eext) · [安装、连接与排错](extension/easyeda-pro-bridge/README.md) |
 | 编写自动化脚本 | [Python 示例与模块索引](docs/USAGE.md#python-接口) · [接口目录](docs/INTERFACE_CATALOG.md) |
 
 ## 安装
 
 如果使用便携包，在解压目录把下面命令中的 `jlceda` 换成 `.\jlceda.exe`。运行 Python 示例或开发项目时需要 **Python 3.11 或更高版本**。Node.js 仅用于插件开发与测试。
 
-以下命令在含有 `pyproject.toml` 的源码目录中运行。已有 wheel 时，将 `python -m pip install -e .` 换为 `python -m pip install .\jlceda_api-0.1.0-py3-none-any.whl`，按实际位置修改文件路径。
+以下命令在含有 `pyproject.toml` 的源码目录中运行。已有 wheel 时，将 `python -m pip install -e .` 换为 `python -m pip install .\jlceda_api-0.1.5-py3-none-any.whl`，按实际位置修改文件路径。
 
 ```powershell
 python --version

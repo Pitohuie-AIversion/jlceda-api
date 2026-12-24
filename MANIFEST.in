@@ -4,7 +4,7 @@ include scripts/build_windows.py
 recursive-include tests *.py
 include extension/easyeda-pro-bridge/*.json
 include extension/easyeda-pro-bridge/README.md
-include extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.4.eext
+include extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.5.eext
 include extension/easyeda-pro-bridge/dist/index.js
 include extension/easyeda-pro-bridge/src/*.ts
 include extension/easyeda-pro-bridge/tests/*.ts

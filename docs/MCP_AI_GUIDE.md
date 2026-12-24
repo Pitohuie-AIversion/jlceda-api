@@ -83,7 +83,7 @@ Python 版会使用虚拟环境的 Python 可执行文件和 `["-m", "jlceda.mcp
 
 ## 4. 连接正在运行的桌面画布
 
-1. 按[插件连接指南](../extension/easyeda-pro-bridge/README.md)导入 [Bridge v0.1.4](../extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.4.eext)，允许外部交互。
+1. 按[插件连接指南](../extension/easyeda-pro-bridge/README.md)导入 [Bridge v0.1.5](../extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.5.eext)，允许外部交互。
 2. 在另一个终端启动 `jlceda serve --port 8765`，便携版运行 `.\jlceda.exe serve --port 8765`。保持终端运行。已有服务时直接复用。
 3. 在插件菜单选择 **Check Local RPC Server**，再选择 **Start Reverse Canvas Sync**。
 4. 让 AI 按顺序调用 `jlceda_live_desktop` 的 `health`、`ping`、`project_info`、`current_doc`。`health.ok` 说明服务在线，`ping.has_eda` 说明扩展能访问编辑器。核对工程、文档和板名后再修改。

@@ -49,6 +49,9 @@ def package(output: Path) -> None:
     (output / "MCP-Config.cmd").write_text(
         '@echo off\nchcp 65001 >nul\n"%~dp0jlceda.exe" mcp --print-config\npause\n', encoding="ascii"
     )
+    (output / "Start-Bridge.cmd").write_text(
+        '@echo off\ncd /d "%~dp0"\n"%~dp0jlceda.exe" serve --port 8765\npause\n', encoding="ascii"
+    )
     licenses = output / "licenses"
     licenses.mkdir(exist_ok=True)
     for dist in metadata.distributions():
@@ -68,7 +71,7 @@ def package(output: Path) -> None:
     entry = config["mcpServers"]["jlceda"]
     assert Path(entry["command"]) == exe and entry["args"] == ["mcp"]
     assert len(json.loads(subprocess.check_output([exe, "mcp", "--list-tools"]))) == 16
-    archive = DIST / f"jlceda-{metadata.version('jlceda-api')}-windows-x64.zip"
+    archive = DIST / f"jlceda-{manifest['version']}-windows-x64.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file in sorted(output.rglob("*")):
             if file.is_file():

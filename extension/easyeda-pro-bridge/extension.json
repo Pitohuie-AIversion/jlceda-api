@@ -3,7 +3,7 @@
   "uuid": "7f3c9d1a4b2e4c80a5e61d9b8c7e2a10",
   "displayName": "jlceda Python RPC Bridge",
   "description": "Connects EasyEDA Pro desktop client to the local jlceda Python JSON-RPC 2.0 server with bidirectional canvas control.",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "publisher": "jlceda",
   "engines": {
     "eda": ">=2.2.0"

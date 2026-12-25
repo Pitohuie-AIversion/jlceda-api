@@ -41,9 +41,9 @@ def bundle() -> Path:
 def package(output: Path) -> None:
     manifest = json.loads((ROOT / EXT / "extension.json").read_text(encoding="utf-8"))
     plugin = EXT / f"{manifest['name']}-{manifest['version']}.eext"
-    for item in (plugin, EXT / "README.md", Path("README.md"), Path("docs/MCP_AI_GUIDE.md"),
-                 Path("docs/USAGE.md"), Path("docs/INTERFACE_CATALOG.md"), Path("examples/led_board.py"),
-                 Path("examples/mcp_smoke.py"), Path("tests/test_pcb_length_tuning.py")):
+    for item in (plugin, EXT / "README.md", Path("README.md"), Path("docs/AGENT_ONBOARDING.md"),
+                 Path("docs/MCP_AI_GUIDE.md"), Path("docs/USAGE.md"), Path("docs/INTERFACE_CATALOG.md"),
+                 Path("examples/led_board.py"), Path("examples/mcp_smoke.py"), Path("tests/test_pcb_length_tuning.py")):
         (output / item).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / item, output / item)
     (output / "MCP-Config.cmd").write_text(
@@ -70,7 +70,7 @@ def package(output: Path) -> None:
     config = json.loads(subprocess.check_output([exe, "mcp", "--print-config"]))
     entry = config["mcpServers"]["jlceda"]
     assert Path(entry["command"]) == exe and entry["args"] == ["mcp"]
-    assert len(json.loads(subprocess.check_output([exe, "mcp", "--list-tools"]))) == 16
+    assert len(json.loads(subprocess.check_output([exe, "mcp", "--list-tools"]))) == 17
     archive = DIST / f"jlceda-{manifest['version']}-windows-x64.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file in sorted(output.rglob("*")):

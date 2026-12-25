@@ -10,7 +10,7 @@ from typing import Any, Literal
 from pydantic import ValidationError as PydanticValidationError
 
 from jlceda.core.errors import BridgeError, ValidationError
-from jlceda.core.validation import require_non_empty_str, require_positive
+from jlceda.core.validation import require_finite, require_non_empty_str, require_positive
 from jlceda.dmt.models import DMT_ProjectInfo
 from jlceda.eda import EdaAPI
 from jlceda.live.models import (
@@ -18,6 +18,8 @@ from jlceda.live.models import (
     LivePingResult,
     LiveProjectInfo,
     LiveSyncResult,
+    mm_to_pcb_mil,
+    mm_to_sch_coord,
 )
 from jlceda.live.pcb import LivePcbClient
 from jlceda.live.sch import LiveSchClient
@@ -31,6 +33,8 @@ from jlceda.sys.bridge import SYS_Bridge
 from jlceda.sys.rpc_server import SYS_RpcServer
 
 _VALID_COORD_UNITS = frozenset({"mm", "native"})
+_VALID_LIBRARY_KINDS = frozenset({"device", "footprint", "symbol"})
+_VALID_PLACE_DOMAINS = frozenset({"sch", "pcb"})
 
 
 def _validate_coord_unit(coord_unit: str) -> Literal["mm", "native"]:
@@ -395,6 +399,273 @@ class LiveEdaClient:
                 if not entry.get("libraryUuid"):
                     entry["libraryUuid"] = sys_lib_uuid
         return items
+
+    def search_library(
+        self,
+        query: str = "",
+        *,
+        lcsc_part: str | None = None,
+        kind: Literal["device", "footprint", "symbol"] = "device",
+        limit: int = 10,
+    ) -> dict[str, Any]:
+        """Search LCEDA native library (devices, footprints, symbols) with graceful fallback."""
+        if kind not in _VALID_LIBRARY_KINDS:
+            raise ValidationError(
+                f"Unsupported library kind {kind!r}; expected one of {sorted(_VALID_LIBRARY_KINDS)}",
+                details={"kind": kind},
+            )
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValidationError(
+                f"limit must be a positive integer >= 1, got {limit!r}",
+                details={"limit": limit},
+            )
+        if not isinstance(query, str):
+            raise ValidationError(
+                f"query must be a str, got {type(query).__name__}",
+                details={"query": repr(query)},
+            )
+        if lcsc_part is not None and not isinstance(lcsc_part, str):
+            raise ValidationError(
+                f"lcsc_part must be a str or None, got {type(lcsc_part).__name__}",
+                details={"lcsc_part": repr(lcsc_part)},
+            )
+        clean_query = query.strip()
+        clean_lcsc = lcsc_part.strip() if lcsc_part is not None else ""
+        if not clean_query and not clean_lcsc:
+            raise ValidationError(
+                "At least one of non-empty query or lcsc_part must be provided",
+                details={"query": query, "lcsc_part": lcsc_part},
+            )
+
+        payload = {
+            "query": clean_query,
+            "lcsc_part": clean_lcsc or None,
+            "kind": kind,
+            "limit": limit,
+        }
+        try:
+            raw = self._transport.execute("search_native_library", payload)
+        except BridgeError as exc:
+            if "Unsupported canvas action" not in exc.message:
+                raise
+            try:
+                items: list[dict[str, Any]] = []
+                if kind == "device":
+                    if clean_lcsc:
+                        found = self.search_device_by_lcsc(clean_lcsc)
+                        if found is not None:
+                            items = [found]
+                    else:
+                        items = self.search_devices(clean_query, limit=limit)
+                else:
+                    api_path = "lib_Footprint.search" if kind == "footprint" else "lib_Symbol.search"
+                    search_term = clean_query or clean_lcsc
+                    if kind == "footprint":
+                        raw_list = self.invoke_api(api_path, search_term, None, None, limit, 1)
+                    else:
+                        raw_list = self.invoke_api(api_path, search_term, None, None, None, limit, 1)
+                    if isinstance(raw_list, list):
+                        items = [dict(entry) for entry in raw_list if isinstance(entry, dict)][:limit]
+                        if any(not entry.get("libraryUuid") for entry in items):
+                            sys_lib_uuid = self._get_system_library_uuid()
+                            for entry in items:
+                                if not entry.get("libraryUuid"):
+                                    entry["libraryUuid"] = sys_lib_uuid
+                return {
+                    "ok": True,
+                    "supported": True,
+                    "fallback_recommended": False,
+                    "kind": kind,
+                    "items": items,
+                    "error": None,
+                }
+            except BridgeError as fallback_exc:
+                if fallback_exc.code == "BRIDGE_UNAUTHORIZED":
+                    raise
+                return {
+                    "ok": False,
+                    "supported": False,
+                    "fallback_recommended": True,
+                    "kind": kind,
+                    "items": [],
+                    "error": fallback_exc.message,
+                }
+
+        if not isinstance(raw, dict):
+            raise BridgeError(
+                "Malformed search_native_library response from bridge",
+                details={"result": raw},
+            )
+        ok = bool(raw.get("ok", False))
+        supported = bool(raw.get("supported", ok))
+        fallback_recommended = bool(raw.get("fallback_recommended", not ok))
+        raw_items = raw.get("items")
+        items_out = (
+            [dict(entry) for entry in raw_items if isinstance(entry, dict)][:limit]
+            if isinstance(raw_items, list)
+            else []
+        )
+        err_val = raw.get("error")
+        return {
+            "ok": ok,
+            "supported": supported,
+            "fallback_recommended": fallback_recommended,
+            "kind": kind,
+            "items": items_out,
+            "error": str(err_val) if err_val is not None else None,
+        }
+
+    def place_native_component(
+        self,
+        *,
+        domain: Literal["sch", "pcb"] = "pcb",
+        component: dict[str, Any] | None = None,
+        lcsc_part: str | None = None,
+        query: str | None = None,
+        x: float = 0.0,
+        y: float = 0.0,
+        rotation: float = 0.0,
+        layer: int = 1,
+        designator: str | None = None,
+        value: str | None = None,
+    ) -> dict[str, Any]:
+        """Place a native library device/footprint/symbol on the active SCH or PCB canvas."""
+        if domain not in _VALID_PLACE_DOMAINS:
+            raise ValidationError(
+                f"Unsupported domain {domain!r}; expected 'sch' or 'pcb'",
+                details={"domain": domain},
+            )
+        x_val = require_finite(x, "x")
+        y_val = require_finite(y, "y")
+        rot_val = require_finite(rotation, "rotation")
+        if isinstance(layer, bool) or not isinstance(layer, int):
+            raise ValidationError(
+                f"layer must be an integer, got {type(layer).__name__}",
+                details={"layer": repr(layer)},
+            )
+        if domain == "pcb" and layer not in (1, 2):
+            raise ValidationError(
+                f"PCB component layer must be 1 (Top) or 2 (Bottom), got {layer}",
+                details={"layer": layer},
+            )
+        if component is not None:
+            if not isinstance(component, dict) or not str(component.get("uuid") or "").strip():
+                raise ValidationError(
+                    "component must be a dict containing a non-empty 'uuid'",
+                    details={"component": component},
+                )
+        if lcsc_part is not None and not isinstance(lcsc_part, str):
+            raise ValidationError(
+                f"lcsc_part must be a str or None, got {type(lcsc_part).__name__}",
+                details={"lcsc_part": repr(lcsc_part)},
+            )
+        if query is not None and not isinstance(query, str):
+            raise ValidationError(
+                f"query must be a str or None, got {type(query).__name__}",
+                details={"query": repr(query)},
+            )
+        clean_lcsc = lcsc_part.strip() if lcsc_part and lcsc_part.strip() else None
+        clean_query = query.strip() if query and query.strip() else None
+        if component is None and clean_lcsc is None and clean_query is None:
+            raise ValidationError(
+                "At least one of component, lcsc_part, or query must be provided",
+                details={"lcsc_part": lcsc_part, "query": query},
+            )
+
+        if self._coord_unit == "mm":
+            cx = mm_to_sch_coord(x_val) if domain == "sch" else mm_to_pcb_mil(x_val)
+            cy = mm_to_sch_coord(y_val) if domain == "sch" else mm_to_pcb_mil(y_val)
+        else:
+            cx = x_val
+            cy = y_val
+
+        payload = {
+            "domain": domain,
+            "component": dict(component) if component is not None else None,
+            "lcsc_part": clean_lcsc,
+            "query": clean_query,
+            "x": cx,
+            "y": cy,
+            "rotation": rot_val,
+            "layer": layer,
+            "designator": designator,
+            "value": value,
+        }
+        try:
+            raw = self._transport.execute("place_native_component", payload)
+        except BridgeError as exc:
+            if "Unsupported canvas action" not in exc.message:
+                raise
+            try:
+                comp_ref = dict(component) if component is not None else None
+                if comp_ref is None:
+                    if clean_lcsc is not None:
+                        comp_ref = self.search_device_by_lcsc(clean_lcsc)
+                    elif clean_query is not None:
+                        found = self.search_devices(clean_query, limit=1)
+                        comp_ref = found[0] if found else None
+                if comp_ref is None:
+                    return {
+                        "placed": False,
+                        "primitiveId": None,
+                        "designator": None,
+                        "name": None,
+                        "fallback_recommended": True,
+                        "reason": "Component not found in native library",
+                    }
+                if domain == "sch":
+                    placed = self.sch.place_component(
+                        comp_ref,
+                        x_val,
+                        y_val,
+                        designator=designator,
+                        value=value,
+                        rotation=rot_val,
+                    )
+                else:
+                    placed = self.pcb.place_component(
+                        comp_ref,
+                        x_val,
+                        y_val,
+                        layer=layer,
+                        rotation=rot_val,
+                        designator=designator,
+                        value=value,
+                    )
+                return {
+                    "placed": True,
+                    "primitiveId": placed.primitive_id or None,
+                    "designator": placed.designator or None,
+                    "name": placed.name or None,
+                    "fallback_recommended": False,
+                    "reason": None,
+                }
+            except BridgeError as fallback_exc:
+                if fallback_exc.code == "BRIDGE_UNAUTHORIZED":
+                    raise
+                return {
+                    "placed": False,
+                    "primitiveId": None,
+                    "designator": None,
+                    "name": None,
+                    "fallback_recommended": True,
+                    "reason": fallback_exc.message,
+                }
+
+        if not isinstance(raw, dict):
+            raise BridgeError(
+                "Malformed place_native_component response from bridge",
+                details={"result": raw},
+            )
+        placed_ok = bool(raw.get("placed", False))
+        return {
+            "placed": placed_ok,
+            "primitiveId": raw.get("primitiveId"),
+            "designator": raw.get("designator"),
+            "name": raw.get("name"),
+            "fallback_recommended": bool(raw.get("fallback_recommended", not placed_ok)),
+            "reason": raw.get("reason"),
+        }
 
     def sync_project(
         self,

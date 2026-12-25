@@ -757,6 +757,434 @@ var edaEsbuildExportName = (() => {
     }
     return poly;
   }
+  function normalizeSearchItem(serialized, sysLibUuid) {
+    if (serialized === null || typeof serialized !== "object" || Array.isArray(serialized)) {
+      return null;
+    }
+    const item = { ...serialized };
+    const existingLib = typeof item.libraryUuid === "string" ? item.libraryUuid.trim() : "";
+    if (!existingLib && sysLibUuid) {
+      item.libraryUuid = sysLibUuid;
+    }
+    if (item.name === void 0) {
+      if (typeof item.displayTitle === "string" && item.displayTitle.length > 0) {
+        item.name = item.displayTitle;
+      } else if (typeof item.title === "string" && item.title.length > 0) {
+        item.name = item.title;
+      }
+    }
+    return item;
+  }
+  async function resolveSystemLibraryUuid(api) {
+    try {
+      const fn = api.lib_LibrariesList?.getSystemLibraryUuid;
+      if (typeof fn !== "function") {
+        return void 0;
+      }
+      const val = await fn.call(api.lib_LibrariesList);
+      return typeof val === "string" && val.trim().length > 0 ? val.trim() : void 0;
+    } catch {
+      return void 0;
+    }
+  }
+  async function executeSearchNativeLibrary(api, params) {
+    if (!api) {
+      return {
+        ok: false,
+        supported: false,
+        fallback_recommended: true,
+        error: "Global eda API object is unavailable",
+        items: []
+      };
+    }
+    const query = typeof params.query === "string" ? params.query.trim() : "";
+    const lcscPart = typeof params.lcsc_part === "string" ? params.lcsc_part.trim() : "";
+    const kind = typeof params.kind === "string" ? params.kind.trim().toLowerCase() : "device";
+    const rawLimit = params.limit;
+    const limit = typeof rawLimit === "number" && Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.floor(rawLimit) : 10;
+    if (kind !== "device" && kind !== "footprint" && kind !== "symbol") {
+      return {
+        ok: false,
+        supported: false,
+        fallback_recommended: true,
+        error: `Unsupported library search kind: ${kind}`,
+        items: []
+      };
+    }
+    if (!query && !lcscPart) {
+      return {
+        ok: false,
+        supported: false,
+        fallback_recommended: true,
+        error: "query or lcsc_part is required",
+        items: []
+      };
+    }
+    try {
+      const sysLibUuid = await resolveSystemLibraryUuid(api);
+      let rawItems = [];
+      if (kind === "device") {
+        if (lcscPart) {
+          const getByLcsc = api.lib_Device?.getByLcscIds;
+          if (typeof getByLcsc !== "function") {
+            return {
+              ok: false,
+              supported: false,
+              fallback_recommended: true,
+              error: "eda.lib_Device.getByLcscIds is unavailable",
+              items: []
+            };
+          }
+          const res = await api.lib_Device.getByLcscIds(lcscPart, sysLibUuid);
+          if (Array.isArray(res)) {
+            rawItems = res;
+          } else if (res !== null && res !== void 0) {
+            rawItems = [res];
+          }
+        } else {
+          let usedBatch = false;
+          let batchError;
+          const batchFn = api.lib_Device?.batchSearchDevices;
+          if (limit <= 10 && typeof batchFn === "function") {
+            const batchLimit = Math.max(1, Math.min(10, limit));
+            try {
+              const groups = await batchFn.call(api.lib_Device, {
+                queries: [{ wd: query, limit: batchLimit }]
+              });
+              if (Array.isArray(groups)) {
+                for (const grp of groups) {
+                  if (grp && Array.isArray(grp.devices)) {
+                    rawItems.push(...grp.devices);
+                  }
+                }
+              }
+              if (rawItems.length > 0) {
+                usedBatch = true;
+              }
+            } catch (err) {
+              batchError = formatError(err);
+            }
+          }
+          if (!usedBatch) {
+            const searchFn = api.lib_Device?.search;
+            if (typeof searchFn !== "function") {
+              return {
+                ok: false,
+                supported: false,
+                fallback_recommended: true,
+                error: batchError ?? "eda.lib_Device.search is unavailable",
+                items: []
+              };
+            }
+            const searchRes = await searchFn.call(
+              api.lib_Device,
+              query,
+              sysLibUuid,
+              void 0,
+              void 0,
+              limit,
+              1
+            );
+            if (Array.isArray(searchRes)) {
+              rawItems = searchRes;
+            }
+          }
+        }
+      } else if (kind === "footprint") {
+        const searchFn = api.lib_Footprint?.search;
+        if (typeof searchFn !== "function") {
+          return {
+            ok: false,
+            supported: false,
+            fallback_recommended: true,
+            error: "eda.lib_Footprint.search is unavailable",
+            items: []
+          };
+        }
+        const res = await searchFn.call(
+          api.lib_Footprint,
+          query || lcscPart,
+          sysLibUuid,
+          void 0,
+          limit,
+          1
+        );
+        if (Array.isArray(res)) {
+          rawItems = res;
+        }
+      } else {
+        const searchFn = api.lib_Symbol?.search;
+        if (typeof searchFn !== "function") {
+          return {
+            ok: false,
+            supported: false,
+            fallback_recommended: true,
+            error: "eda.lib_Symbol.search is unavailable",
+            items: []
+          };
+        }
+        const res = await searchFn.call(
+          api.lib_Symbol,
+          query || lcscPart,
+          sysLibUuid,
+          void 0,
+          void 0,
+          limit,
+          1
+        );
+        if (Array.isArray(res)) {
+          rawItems = res;
+        }
+      }
+      const items = [];
+      for (const raw of rawItems) {
+        if (items.length >= limit) {
+          break;
+        }
+        const serialized = await serializeResult(raw);
+        const normalized = normalizeSearchItem(serialized, sysLibUuid);
+        if (normalized) {
+          items.push(normalized);
+        }
+      }
+      return { ok: true, supported: true, items };
+    } catch (err) {
+      return {
+        ok: false,
+        supported: false,
+        fallback_recommended: true,
+        error: formatError(err),
+        items: []
+      };
+    }
+  }
+  function readPrimitiveState(prim, methodName, propName) {
+    if (prim === null || typeof prim !== "object") {
+      return void 0;
+    }
+    const rec = prim;
+    const fn = rec[methodName];
+    if (typeof fn === "function") {
+      try {
+        return fn.call(prim);
+      } catch {
+        return rec[propName];
+      }
+    }
+    return rec[propName];
+  }
+  async function executePlaceNativeComponent(api, params) {
+    if (!api) {
+      return {
+        placed: false,
+        fallback_recommended: true,
+        reason: "Global eda API object is unavailable"
+      };
+    }
+    const domain = typeof params.domain === "string" ? params.domain.trim().toLowerCase() : "pcb";
+    if (domain !== "sch" && domain !== "pcb") {
+      return {
+        placed: false,
+        fallback_recommended: true,
+        reason: `Unsupported domain: ${domain}`
+      };
+    }
+    try {
+      const getDocInfo = api.dmt_SelectControl?.getCurrentDocumentInfo;
+      if (typeof getDocInfo !== "function") {
+        return {
+          placed: false,
+          fallback_recommended: true,
+          reason: "eda.dmt_SelectControl.getCurrentDocumentInfo is unavailable"
+        };
+      }
+      const docInfo = await getDocInfo.call(api.dmt_SelectControl);
+      const expectedDocType = domain === "sch" ? 1 : 3;
+      if (!docInfo || docInfo.documentType !== expectedDocType) {
+        return {
+          placed: false,
+          fallback_recommended: true,
+          reason: "wrong_document_type",
+          current_document_type: docInfo?.documentType ?? null
+        };
+      }
+      const sysLibUuid = await resolveSystemLibraryUuid(api);
+      let compRef = null;
+      if (params.component !== null && params.component !== void 0 && typeof params.component === "object" && !Array.isArray(params.component)) {
+        compRef = { ...params.component };
+        if (!compRef.libraryUuid && sysLibUuid) {
+          compRef.libraryUuid = sysLibUuid;
+        }
+      } else {
+        const lcscPart = typeof params.lcsc_part === "string" ? params.lcsc_part.trim() : "";
+        const query = typeof params.query === "string" ? params.query.trim() : "";
+        if (!lcscPart && !query) {
+          return {
+            placed: false,
+            fallback_recommended: true,
+            reason: "component, lcsc_part, or query is required"
+          };
+        }
+        const searchRes = await executeSearchNativeLibrary(api, {
+          kind: "device",
+          lcsc_part: lcscPart || void 0,
+          query: query || void 0,
+          limit: 1
+        });
+        if (!searchRes.ok || searchRes.items.length === 0) {
+          return {
+            placed: false,
+            fallback_recommended: true,
+            reason: searchRes.error ?? "Component not found in native library"
+          };
+        }
+        compRef = { ...searchRes.items[0] };
+        if (!compRef.libraryUuid && sysLibUuid) {
+          compRef.libraryUuid = sysLibUuid;
+        }
+      }
+      if (typeof compRef.uuid !== "string" || !compRef.uuid) {
+        return {
+          placed: false,
+          fallback_recommended: true,
+          reason: "Resolved component is missing uuid"
+        };
+      }
+      const x = typeof params.x === "number" && Number.isFinite(params.x) ? params.x : 0;
+      const y = typeof params.y === "number" && Number.isFinite(params.y) ? params.y : 0;
+      const rotation = typeof params.rotation === "number" && Number.isFinite(params.rotation) ? params.rotation : 0;
+      const designator = typeof params.designator === "string" ? params.designator : void 0;
+      const value = typeof params.value === "string" ? params.value : void 0;
+      let created;
+      if (domain === "sch") {
+        const createFn2 = api.sch_PrimitiveComponent?.create;
+        if (typeof createFn2 !== "function") {
+          return {
+            placed: false,
+            fallback_recommended: true,
+            reason: "eda.sch_PrimitiveComponent.create is unavailable"
+          };
+        }
+        created = await createFn2.call(
+          api.sch_PrimitiveComponent,
+          compRef,
+          x,
+          y,
+          void 0,
+          rotation,
+          false,
+          true,
+          true
+        );
+        const primitiveId2 = readPrimitiveState(created, "getState_PrimitiveId", "primitiveId");
+        if (typeof primitiveId2 !== "string" || !primitiveId2) {
+          return {
+            placed: false,
+            fallback_recommended: true,
+            reason: "sch_PrimitiveComponent.create returned empty result"
+          };
+        }
+        if (designator !== void 0 || value !== void 0) {
+          const patch = {};
+          if (designator !== void 0) {
+            patch.designator = designator;
+          }
+          if (value !== void 0) {
+            patch.otherProperty = { Value: value };
+          }
+          if (typeof api.sch_PrimitiveComponent?.modify === "function") {
+            await api.sch_PrimitiveComponent.modify(
+              primitiveId2,
+              patch
+            );
+          }
+          if (typeof api.sch_PrimitiveComponent?.get === "function") {
+            const refreshed = await api.sch_PrimitiveComponent.get(primitiveId2);
+            if (refreshed) {
+              created = refreshed;
+            }
+          }
+        }
+        const outDes2 = readPrimitiveState(created, "getState_Designator", "designator");
+        const outName2 = readPrimitiveState(created, "getState_Name", "name");
+        const outX2 = readPrimitiveState(created, "getState_X", "x");
+        const outY2 = readPrimitiveState(created, "getState_Y", "y");
+        return {
+          placed: true,
+          primitiveId: primitiveId2,
+          designator: typeof outDes2 === "string" ? outDes2 : designator ?? null,
+          name: typeof outName2 === "string" ? outName2 : typeof compRef.name === "string" ? compRef.name : null,
+          x: typeof outX2 === "number" ? outX2 : x,
+          y: typeof outY2 === "number" ? outY2 : y
+        };
+      }
+      const createFn = api.pcb_PrimitiveComponent?.create;
+      if (typeof createFn !== "function") {
+        return {
+          placed: false,
+          fallback_recommended: true,
+          reason: "eda.pcb_PrimitiveComponent.create is unavailable"
+        };
+      }
+      const layer = typeof params.layer === "number" && Number.isFinite(params.layer) ? params.layer : 1;
+      created = await createFn.call(
+        api.pcb_PrimitiveComponent,
+        compRef,
+        layer,
+        x,
+        y,
+        rotation,
+        false
+      );
+      const primitiveId = readPrimitiveState(created, "getState_PrimitiveId", "primitiveId");
+      if (typeof primitiveId !== "string" || !primitiveId) {
+        return {
+          placed: false,
+          fallback_recommended: true,
+          reason: "pcb_PrimitiveComponent.create returned empty result"
+        };
+      }
+      if (designator !== void 0 || value !== void 0) {
+        const patch = {};
+        if (designator !== void 0) {
+          patch.designator = designator;
+        }
+        if (value !== void 0) {
+          patch.otherProperty = { Value: value };
+        }
+        if (typeof api.pcb_PrimitiveComponent?.modify === "function") {
+          await api.pcb_PrimitiveComponent.modify(
+            primitiveId,
+            patch
+          );
+        }
+        if (typeof api.pcb_PrimitiveComponent?.get === "function") {
+          const refreshed = await api.pcb_PrimitiveComponent.get(primitiveId);
+          if (refreshed) {
+            created = refreshed;
+          }
+        }
+      }
+      const outDes = readPrimitiveState(created, "getState_Designator", "designator");
+      const outName = readPrimitiveState(created, "getState_Name", "name");
+      const outX = readPrimitiveState(created, "getState_X", "x");
+      const outY = readPrimitiveState(created, "getState_Y", "y");
+      return {
+        placed: true,
+        primitiveId,
+        designator: typeof outDes === "string" ? outDes : designator ?? null,
+        name: typeof outName === "string" ? outName : typeof compRef.name === "string" ? compRef.name : null,
+        x: typeof outX === "number" ? outX : x,
+        y: typeof outY === "number" ? outY : y
+      };
+    } catch (err) {
+      return {
+        placed: false,
+        fallback_recommended: true,
+        reason: formatError(err)
+      };
+    }
+  }
   async function executeCanvasCommand(cmd, deps = {}, notifier) {
     const api = (deps.getEda ?? getDefaultEda)();
     const activeNotifier = notifier ?? new BridgeNotifier(deps);
@@ -848,6 +1276,12 @@ var edaEsbuildExportName = (() => {
           throw new Error("Export returned empty result");
         }
         return serializeResult(file);
+      }
+      case "search_native_library": {
+        return executeSearchNativeLibrary(api, params);
+      }
+      case "place_native_component": {
+        return executePlaceNativeComponent(api, params);
       }
       case "batch": {
         if (!Array.isArray(params.commands)) {
@@ -1647,7 +2081,11 @@ var edaEsbuildExportName = (() => {
       pollOnceReverseCommand: pollOnceScoped
     };
   }
-  var defaultRuntime = createBridgeRuntime();
+  var GLOBAL_RUNTIME_KEY = "__jlcedaBridgeRuntime_v015__";
+  var globalHolder = globalThis;
+  var existingRuntime = globalHolder[GLOBAL_RUNTIME_KEY];
+  var defaultRuntime = existingRuntime && typeof existingRuntime.showBridgeStatus === "function" ? existingRuntime : createBridgeRuntime();
+  globalHolder[GLOBAL_RUNTIME_KEY] = defaultRuntime;
   var activate = defaultRuntime.activate;
   var pingBridge = defaultRuntime.pingBridge;
   var showBridgeStatus = defaultRuntime.showBridgeStatus;

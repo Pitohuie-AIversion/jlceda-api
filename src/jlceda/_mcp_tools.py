@@ -42,7 +42,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_search_parts",
-            "description": "Search built-in jlceda standard library components (resistors, capacitors, ICs, connectors, power symbols).",
+            "description": "Search both built-in jlceda standard library components and custom parts defined via jlceda_define_part.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -51,6 +51,152 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "lcsc_part": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
                 },
+            },
+        },
+        {
+            "name": "jlceda_define_part",
+            "description": "Define and register a custom schematic symbol, IPC-7351 footprint (or custom pads), and device in the jlceda custom library.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "description": "Unique custom device/part name, e.g. ESP32_S3_MINI.",
+                    },
+                    "designator_prefix": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "default": "U",
+                        "description": "Reference designator prefix (e.g. U, R, C, J, Q, D).",
+                    },
+                    "classification": {
+                        "type": "string",
+                        "enum": [
+                            "RESISTOR",
+                            "CAPACITOR",
+                            "INDUCTOR",
+                            "DIODE",
+                            "TRANSISTOR",
+                            "IC",
+                            "CONNECTOR",
+                            "POWER",
+                            "MECHANICAL",
+                            "OTHER",
+                        ],
+                        "default": "IC",
+                        "description": "Library component classification.",
+                    },
+                    "value": {
+                        "type": "string",
+                        "description": "Optional default value shown in schematic and BOM.",
+                    },
+                    "lcsc_part": {
+                        "type": "string",
+                        "description": "Optional LCSC supplier part code, e.g. C2913202.",
+                    },
+                    "mpn": {
+                        "type": "string",
+                        "description": "Optional manufacturer part number.",
+                    },
+                    "manufacturer": {
+                        "type": "string",
+                        "description": "Optional manufacturer name.",
+                    },
+                    "pins": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Schematic symbol pins (aligned automatically to 2.54 mm grid).",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "number": {"type": "string", "pattern": r"\S"},
+                                "name": {"type": "string", "pattern": r"\S"},
+                                "electrical_type": {
+                                    "type": "string",
+                                    "enum": [
+                                        "INPUT",
+                                        "OUTPUT",
+                                        "BIDIRECTIONAL",
+                                        "POWER_IN",
+                                        "POWER_OUT",
+                                        "PASSIVE",
+                                        "OPEN_COLLECTOR",
+                                        "NC",
+                                        "UNSPECIFIED",
+                                    ],
+                                    "default": "PASSIVE",
+                                },
+                                "side": {
+                                    "type": "string",
+                                    "enum": ["left", "right", "top", "bottom"],
+                                },
+                            },
+                            "required": ["number"],
+                        },
+                    },
+                    "footprint_template": {
+                        "type": "string",
+                        "description": "IPC-7351 footprint template name/alias (e.g. 0603_SMD, SOT-23, SOIC-8, TSSOP-16, QFN-24, LQFP-48, DIP-8, HDR-1x4). Mutually exclusive with custom_pads.",
+                    },
+                    "footprint_name": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "description": "Optional footprint name override.",
+                    },
+                    "exposed_pad": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Include center exposed thermal pad 'EP' (supported on QFN-16, QFN-24, QFN-32).",
+                    },
+                    "custom_pads": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Explicit custom footprint pads. Mutually exclusive with footprint_template.",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "properties": {
+                                "pad_number": {"type": "string", "pattern": r"\S"},
+                                "x": {"type": "number"},
+                                "y": {"type": "number"},
+                                "width": {"type": "number", "exclusiveMinimum": 0},
+                                "height": {"type": "number", "exclusiveMinimum": 0},
+                                "shape": {
+                                    "type": "string",
+                                    "enum": ["RECT", "ROUND", "OVAL", "POLYGON"],
+                                    "default": "RECT",
+                                },
+                                "pad_type": {
+                                    "type": "string",
+                                    "enum": ["SMD", "THT", "NPTH"],
+                                    "default": "SMD",
+                                },
+                                "drill_diameter": {"type": "number", "minimum": 0, "default": 0.0},
+                                "layer": {"type": "integer", "default": 1},
+                                "rotation": {"type": "number", "default": 0.0},
+                            },
+                            "required": ["pad_number", "x", "y", "width", "height"],
+                        },
+                    },
+                    "pin_map": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string", "pattern": r"\S"},
+                        "description": "Optional mapping from symbol pin number to footprint pad number (defaults to 1:1).",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Allow replacing an existing custom part with the same name.",
+                    },
+                },
+                "required": ["name", "pins"],
+            },
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "openWorldHint": False,
             },
         },
         {
@@ -84,11 +230,14 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_create_project",
-            "description": "Create a complete schematic + PCB project from components and net connections, optionally auto-placing, auto-routing, running ERC/DRC, and saving.",
+            "description": "Create a complete schematic + PCB project from components and net connections, optionally auto-placing, auto-routing, running ERC/DRC, and saving. For LCEDA-Pro 4.1.128 desktop import, save as .epro2 inside LCEDA-Pro\\projects\\ (allowed-roots).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "output_path": {"type": "string"},
+                    "output_path": {
+                        "type": "string",
+                        "description": "Local path, preferably absolute. Recommend .epro2 inside LCEDA-Pro\\projects\\ (allowed-roots) for LCEDA-Pro 4.1.128 desktop import.",
+                    },
                     "name": {"type": "string"},
                     "board_width_mm": {"type": "number", "exclusiveMinimum": 0, "default": 50.0},
                     "board_height_mm": {"type": "number", "exclusiveMinimum": 0, "default": 40.0},
@@ -290,7 +439,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_live_desktop",
-            "description": "Use the configured desktop bridge. Check project_info first. sync_project edits the canvas (replace clears it). export requires output_path.",
+            "description": "Use the configured desktop bridge. Check project_info first. sync_project edits the canvas (replace clears it). search_library and place_component support fallback_to_local=true when offline or unsupported. export requires output_path.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -306,6 +455,8 @@ def tool_definitions() -> list[dict[str, Any]]:
                             "sync_project",
                             "run_drc",
                             "export",
+                            "search_library",
+                            "place_component",
                         ],
                     },
                     "message": {"type": "string"},
@@ -317,6 +468,18 @@ def tool_definitions() -> list[dict[str, Any]]:
                         "enum": ["gerber", "bom", "cpl", "pdf", "step", "dxf", "ipc_netlist", "sch_bom", "sch_netlist", "sch_pdf", "sch_png", "sch_svg"],
                     },
                     "output_path": {"type": "string"},
+                    "query": {"type": "string", "description": "Search keyword for search_library or place_component."},
+                    "lcsc_part": {"type": "string", "description": "LCSC part code (e.g. C25804) for search_library or place_component."},
+                    "kind": {"type": "string", "enum": ["device", "footprint", "symbol"], "default": "device", "description": "Library item kind for search_library."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 10, "description": "Maximum results for search_library."},
+                    "component": {"type": "object", "additionalProperties": True, "description": "Device/component descriptor ({uuid, libraryUuid?, ...}) for place_component."},
+                    "x": {"type": "number", "default": 0.0, "description": "X coordinate in mm for place_component."},
+                    "y": {"type": "number", "default": 0.0, "description": "Y coordinate in mm for place_component."},
+                    "rotation": {"type": "number", "default": 0.0, "description": "Rotation in degrees for place_component."},
+                    "layer": {"type": "integer", "enum": [1, 2], "default": 1, "description": "PCB layer (1=Top, 2=Bottom) for place_component."},
+                    "designator": {"type": "string", "description": "Optional reference designator override for place_component."},
+                    "value": {"type": "string", "description": "Optional component value override for place_component."},
+                    "fallback_to_local": {"type": "boolean", "default": True, "description": "Degrade gracefully to local library matches and workflow guidance when bridge is offline or unsupported."},
                     "timeout": {"type": "number", "exclusiveMinimum": 0, "default": 10.0},
                 },
                 "required": ["action"],
@@ -329,7 +492,8 @@ def tool_definitions() -> list[dict[str, Any]]:
         properties = schema["properties"]
         for field in ("project_path", "src_path", "dst_path", "output_path", "output_csv", "output_dir"):
             if field in properties:
-                properties[field].update(pattern=r"\S", description="Local path, preferably absolute.")
+                properties[field]["pattern"] = r"\S"
+                properties[field].setdefault("description", "Local path, preferably absolute.")
         if "board" in properties:
             properties["board"]["description"] = "Board name or UUID. Required for multi-board projects."
         writes = any(field in properties for field in ("dst_path", "output_path", "output_csv", "output_dir"))
@@ -339,9 +503,10 @@ def tool_definitions() -> list[dict[str, Any]]:
                 "default": False,
                 "description": "Allow replacing existing output files. Only enable when explicitly requested.",
             }
-        tool["annotations"] = {
-            "readOnlyHint": not writes,
-            "destructiveHint": writes,
-            "openWorldHint": tool["name"] == "jlceda_live_desktop",
-        }
+        if "annotations" not in tool:
+            tool["annotations"] = {
+                "readOnlyHint": not writes,
+                "destructiveHint": writes,
+                "openWorldHint": tool["name"] == "jlceda_live_desktop",
+            }
     return tools

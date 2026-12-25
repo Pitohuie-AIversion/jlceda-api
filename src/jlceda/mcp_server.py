@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
+import re
+import signal
 import sys
+import tempfile
+import threading
+import time
 from collections.abc import Sequence
 from copy import deepcopy
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Literal
 from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
@@ -18,7 +24,15 @@ from jlceda._mcp_tools import tool_definitions
 from jlceda._project_io import extract_project_bom_rows, load_project_bundle, project_summary, select_board
 from jlceda._version import __version__
 from jlceda.catalog import get_interface_catalog, verify_manifest
-from jlceda.core.errors import ConflictError, JlcEdaError, NotFoundError, ValidationError
+from jlceda.core.errors import BridgeError, ConflictError, JlcEdaError, NotFoundError, ValidationError
+from jlceda.core.geometry import (
+    BBox,
+    Point2D,
+    distance_point_to_point,
+    distance_point_to_segment,
+    distance_segment_to_segment,
+    rotate_point,
+)
 from jlceda.dmt.models import DMT_ProjectInfo
 from jlceda.dmt.native import (
     ArchiveFormat,
@@ -29,8 +43,21 @@ from jlceda.dmt.native import (
 from jlceda.dmt.project import DMT_Project
 from jlceda.eda import EdaAPI
 from jlceda.lib.lcsc_pricing import LcscPricingClient
-from jlceda.lib.models import LIB_Classification
+from jlceda.lib.models import (
+    LIB_Classification,
+    LIB_Device,
+    LIB_Footprint,
+    LIB_FootprintPad,
+    LIB_Symbol,
+    PadShape,
+    PadType,
+)
 from jlceda.lib.registry import LIB_LibrariesList
+from jlceda.lib.templates import (
+    build_footprint_from_template,
+    build_grid_symbol,
+    normalize_template_name,
+)
 from jlceda.live.client import LiveEdaClient
 from jlceda.pcb.autoroute import (
     AutoPlaceConfig,
@@ -39,6 +66,7 @@ from jlceda.pcb.autoroute import (
     auto_route_board,
 )
 from jlceda.pcb.dfm_verify import DfmRules, verify_manufacturing_dir
+from jlceda.pcb.document import PCB_Document
 from jlceda.pcb.drc import PCB_DRC
 from jlceda.pcb.length_tuning import (
     DiffPairSpec,
@@ -51,9 +79,11 @@ from jlceda.pcb.length_tuning import (
 )
 from jlceda.pcb.manufacture import PCB_ManufactureData
 from jlceda.pcb.panelize import PanelConfig, PanelSeparationMode, panelize_board
+from jlceda.pcb.primitives import PCB_PrimitiveComponent
 from jlceda.pcb.step_export import StepExportOptions, export_board_step, validate_step_text
 from jlceda.sch.erc import SCH_DRC
 from jlceda.sch.netlist import SCH_Netlist
+from jlceda.sch.primitives import SCH_PrimitiveComponent
 from jlceda.sch.spice import (
     GroundTieMode,
     SpiceExportOptions,
@@ -68,6 +98,26 @@ DEFAULT_PROTOCOL_VERSION = _LEGACY_VERSIONS[0]
 _DEFAULT_BRIDGE_URL = "http://127.0.0.1:8765"
 _SERVER_NAME = "jlceda-mcp"
 _MAX_FRAMED_BYTES = 50 * 1024 * 1024
+SCH_GRID_MM = 2.54
+SCH_STUB_LEN_MM = 5.08
+_POWER_RAIL_RE = re.compile(r"^[+-]?\d+(?:\.\d+)?V\d*(?:_[A-Z0-9_]+)?$")
+_GND_EXACT_NAMES = frozenset(
+    {"GND", "AGND", "DGND", "PGND", "VSS", "AVSS", "DVSS", "EARTH", "GND_EARTH"}
+)
+_POWER_PREFIXES = (
+    "VCC",
+    "VDD",
+    "VBUS",
+    "VBAT",
+    "VSYS",
+    "VIN",
+    "VOUT",
+    "AVCC",
+    "DVCC",
+    "AVDD",
+    "DVDD",
+    "PVDD",
+)
 
 
 def _rpc_error(req_id: Any, code: int, message: str, data: Any = None) -> dict[str, Any]:
@@ -135,6 +185,167 @@ def _save_project_with_format(
     return Path(report.output_path), report.target_format.value
 
 
+def _replace_with_retry(src: Path, dst: Path, *, retries: int = 5, delay: float = 0.05) -> None:
+    last_exc: OSError | None = None
+    for attempt in range(max(1, retries)):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            if attempt + 1 < retries:
+                time.sleep(delay * (attempt + 1))
+    if last_exc is not None:
+        raise last_exc
+
+
+def _classify_net_flag_type(net_name: str) -> Literal["GND", "POWER", "NET_LABEL"]:
+    upper = net_name.strip().upper()
+    if (
+        upper in _GND_EXACT_NAMES
+        or upper.startswith("GND")
+        or upper.endswith("GND")
+        or upper.endswith("VSS")
+    ):
+        return "GND"
+    if upper.startswith(_POWER_PREFIXES) or _POWER_RAIL_RE.match(upper) is not None:
+        return "POWER"
+    return "NET_LABEL"
+
+
+def _recommended_lceda_projects_dir() -> str:
+    candidates = (
+        Path(r"X:\Users\Administrator\Documents\LCEDA-Pro\projects"),
+        Path.home() / "Documents" / "LCEDA-Pro" / "projects",
+    )
+    for cand in candidates:
+        if cand.exists():
+            return str(cand)
+    return str(candidates[1])
+
+
+def _is_in_lceda_allowed_roots(path: Path) -> bool:
+    resolved = path.resolve(strict=False)
+    for candidate in (path, resolved):
+        parts_lower = [p.lower() for p in candidate.parts]
+        for idx, part in enumerate(parts_lower[:-1]):
+            if part == "example-projects":
+                return True
+            if part == "projects" and idx > 0 and parts_lower[idx - 1] == "lceda-pro":
+                return True
+    return False
+
+
+def _assess_desktop_import_path(output_path: Path, saved_format: str) -> dict[str, Any]:
+    recommended_dir = _recommended_lceda_projects_dir()
+    in_allowed_root = _is_in_lceda_allowed_roots(output_path)
+    is_epro2 = saved_format == ArchiveFormat.NATIVE_EPRO2.value
+    desktop_import_ready = is_epro2 and in_allowed_root
+    if desktop_import_ready:
+        hint = (
+            "Ready for LCEDA-Pro 4.1.128 desktop import "
+            "(.epro2 saved inside LCEDA-Pro allowed-roots)."
+        )
+    elif not is_epro2 and not in_allowed_root:
+        hint = (
+            f"For LCEDA-Pro 4.1.128 desktop import (/api/client/readFileSync), save as .epro2 "
+            f"inside {recommended_dir!r}; external paths return 'outside-allowed-roots'."
+        )
+    elif not is_epro2:
+        hint = (
+            f"Path is inside LCEDA-Pro allowed-roots, but saved format is {saved_format!r}; "
+            "use .epro2 (target_format='epro2') for direct LCEDA-Pro 4.1.128 desktop import."
+        )
+    else:
+        hint = (
+            f"Saved as .epro2 outside LCEDA-Pro allowed-roots; LCEDA-Pro 4.1.128 "
+            f"/api/client/readFileSync only reads files inside {recommended_dir!r} "
+            "(or example-projects\\) and returns 'outside-allowed-roots' for external paths."
+        )
+    return {
+        "desktop_import_ready": desktop_import_ready,
+        "recommended_desktop_dir": recommended_dir,
+        "desktop_path_hint": hint,
+    }
+
+
+def _detect_min_component_pad_pitch(board: PCB_Document) -> float | None:
+    min_pitch: float | None = None
+    for comp in board.list_primitives("component"):
+        if not isinstance(comp, PCB_PrimitiveComponent) or len(comp.pads) < 2:
+            continue
+        centers = [comp.world_pad_position(pad.pad_number) for pad in comp.pads]
+        for i in range(len(centers)):
+            for j in range(i + 1, len(centers)):
+                dist = distance_point_to_point(centers[i], centers[j])
+                if dist > 1e-6 and (min_pitch is None or dist < min_pitch):
+                    min_pitch = dist
+    return min_pitch
+
+
+def _symbol_body_bounds(
+    comp: SCH_PrimitiveComponent,
+    sym: LIB_Symbol,
+) -> tuple[float, float, float, float] | None:
+    origin = Point2D(x=0.0, y=0.0)
+    rect_xs: list[float] = []
+    rect_ys: list[float] = []
+    for item in sym.graphics:
+        if isinstance(item, dict) and item.get("type") == "rect":
+            for gx, gy in (
+                (float(item["x1"]), float(item["y1"])),
+                (float(item["x2"]), float(item["y2"])),
+                (float(item["x1"]), float(item["y2"])),
+                (float(item["x2"]), float(item["y1"])),
+            ):
+                pt = rotate_point(Point2D(x=gx, y=gy), origin, comp.rotation, mirrored=comp.mirrored)
+                rect_xs.append(comp.x + pt.x)
+                rect_ys.append(comp.y + pt.y)
+    if rect_xs and rect_ys:
+        return (min(rect_xs), min(rect_ys), max(rect_xs), max(rect_ys))
+    if not sym.pins:
+        return None
+    w_pins = [comp.world_pin_position(p.pin_number) for p in sym.pins]
+    min_x = min(p.x for p in w_pins)
+    max_x = max(p.x for p in w_pins)
+    min_y = min(p.y for p in w_pins)
+    max_y = max(p.y for p in w_pins)
+    if max_x - min_x > 4.0 and max_y - min_y > 2.0:
+        return (min_x + 2.54, min_y, max_x - 2.54, max_y)
+    if max_x - min_x > 4.0:
+        return (min_x + 2.54, comp.y - 1.0, max_x - 2.54, comp.y + 1.0)
+    return None
+
+
+def _segment_hits_box(
+    a: Point2D,
+    b: Point2D,
+    box: tuple[float, float, float, float],
+) -> bool:
+    bx0, by0, bx1, by1 = box
+    if bx1 <= bx0 or by1 <= by0:
+        return False
+    if bx0 - 0.1 <= b.x <= bx1 + 0.1 and by0 - 0.1 <= b.y <= by1 + 0.1:
+        return True
+    mid_x = 0.5 * (a.x + b.x)
+    mid_y = 0.5 * (a.y + b.y)
+    if bx0 + 0.05 <= mid_x <= bx1 - 0.05 and by0 + 0.05 <= mid_y <= by1 - 0.05:
+        return True
+    # Check against inner shrunk box so pins touching the boundary are allowed while crossing through body is blocked
+    ix0, iy0, ix1, iy1 = bx0 + 0.1, by0 + 0.1, bx1 - 0.1, by1 - 0.1
+    if ix1 > ix0 and iy1 > iy0:
+        corners = (
+            Point2D(x=ix0, y=iy0),
+            Point2D(x=ix1, y=iy0),
+            Point2D(x=ix1, y=iy1),
+            Point2D(x=ix0, y=iy1),
+        )
+        for i in range(4):
+            if distance_segment_to_segment(a, b, corners[i], corners[(i + 1) % 4]) <= 1e-4:
+                return True
+    return False
+
+
 class JlcEdaMcpServer:
     """Standard Model Context Protocol (MCP) JSON-RPC 2.0 server wrapping jlceda."""
 
@@ -143,6 +354,7 @@ class JlcEdaMcpServer:
         *,
         bridge_url: str = _DEFAULT_BRIDGE_URL,
         token: str | None = None,
+        custom_parts_path: Path | str | None = None,
     ) -> None:
         url = urlsplit(bridge_url)
         if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
@@ -152,10 +364,24 @@ class JlcEdaMcpServer:
         if token is None:
             token = os.environ.get("JLCEDA_BRIDGE_TOKEN")
         self._token = (token or "").strip() or None
+
+        raw_custom = (
+            custom_parts_path
+            if custom_parts_path is not None
+            else os.environ.get("JLCEDA_CUSTOM_PARTS_PATH")
+        )
+        clean_custom = str(raw_custom).strip() if raw_custom is not None else ""
+        self._custom_parts_path: Path | None = Path(clean_custom) if clean_custom else None
+        self._lib_lock = threading.Lock()
+        self._custom_library = LIB_LibrariesList(include_standard_parts=False)
+        if self._custom_parts_path is not None and self._custom_parts_path.is_file():
+            self._load_custom_parts_locked()
+
         self._handlers = {
             "jlceda_catalog": self._tool_catalog,
             "jlceda_verify_manifest": self._tool_verify_manifest,
             "jlceda_search_parts": self._tool_search_parts,
+            "jlceda_define_part": self._tool_define_part,
             "jlceda_inspect_project": self._tool_inspect_project,
             "jlceda_convert_project": self._tool_convert_project,
             "jlceda_create_project": self._tool_create_project,
@@ -175,12 +401,68 @@ class JlcEdaMcpServer:
             tool["name"]: Draft202012Validator(tool["inputSchema"]) for tool in self._tool_defs
         }
 
+    def _load_custom_parts_locked(self) -> None:
+        if self._custom_parts_path is None:
+            return
+        raw_text = self._custom_parts_path.read_text(encoding="utf-8")
+        if not raw_text.strip():
+            return
+        try:
+            data = json.loads(raw_text)
+        except ValueError as exc:
+            raise ValidationError(
+                f"Invalid JSON in custom parts file {self._custom_parts_path}: {exc}",
+                details={"path": str(self._custom_parts_path)},
+            ) from exc
+        self._custom_library.import_library(data, overwrite=True)
+
+    def _save_custom_parts_locked(self) -> None:
+        if self._custom_parts_path is None:
+            return
+        dest = self._custom_parts_path
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            self._custom_library.export_library(),
+            ensure_ascii=False,
+            indent=2,
+            allow_nan=False,
+        )
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(dest.parent),
+            prefix=f".{dest.stem}_",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            _replace_with_retry(tmp_path, dest)
+        except Exception:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+            raise
+
     def client_config(self) -> dict[str, Any]:
         """Generate a client entry for this interpreter without embedding credentials."""
         args = ["mcp"] if getattr(sys, "frozen", False) else ["-m", "jlceda.mcp_server"]
         if self._bridge_url != _DEFAULT_BRIDGE_URL:
             args.extend(["--bridge-url", self._bridge_url])
         return {"mcpServers": {"jlceda": {"command": sys.executable, "args": args}}}
+
+    def http_client_config(
+        self,
+        *,
+        url: str = "http://127.0.0.1:8766/mcp",
+        require_auth: bool = True,
+    ) -> dict[str, Any]:
+        """Generate a Streamable HTTP client config entry without embedding raw secret tokens."""
+        entry: dict[str, Any] = {
+            "type": "streamable-http",
+            "url": url,
+        }
+        if require_auth:
+            entry["headers"] = {"Authorization": "Bearer ${JLCEDA_MCP_TOKEN}"}
+        return {"mcpServers": {"jlceda": entry}}
 
     def list_tools(self) -> list[dict[str, Any]]:
         """Return all registered MCP tool definitions."""
@@ -277,31 +559,218 @@ class JlcEdaMcpServer:
         return verify_manifest(strict=strict)
 
     def _tool_search_parts(self, args: dict[str, Any]) -> dict[str, Any]:
-        lib = LIB_LibrariesList(include_standard_parts=True)
+        builtin_lib = LIB_LibrariesList(include_standard_parts=True)
         cls_raw = args.get("classification")
         cls_filter = LIB_Classification(cls_raw.upper()) if cls_raw else None
-        devices = lib.search(
-            query=str(args.get("query") or ""),
-            classification=cls_filter,
-            lcsc_part=args.get("lcsc_part"),
-            limit=int(args.get("limit", 50)),
-        )
+        query = str(args.get("query") or "")
+        lcsc_part = args.get("lcsc_part")
+        limit = int(args.get("limit", 50))
+
         items: list[dict[str, Any]] = []
-        for dev in devices:
-            sym = lib.get_symbol(dev.symbol_uuid)
-            items.append(
-                {
-                    "name": dev.name,
-                    "uuid": dev.uuid,
-                    "classification": dev.classification.value,
-                    "lcsc_part": dev.lcsc_part,
-                    "mpn": dev.mpn,
-                    "is_virtual": dev.is_virtual,
-                    "default_value": dev.attributes.get("value"),
-                    "pins": [p.pin_number for p in sym.pins],
-                }
+        seen_names: set[str] = set()
+
+        with self._lib_lock:
+            custom_devices = self._custom_library.search(
+                query=query,
+                classification=cls_filter,
+                lcsc_part=lcsc_part,
+                limit=limit,
             )
+            for dev in custom_devices:
+                sym = self._custom_library.get_symbol(dev.symbol_uuid)
+                seen_names.add(dev.name)
+                items.append(
+                    {
+                        "name": dev.name,
+                        "uuid": dev.uuid,
+                        "source": "custom",
+                        "classification": dev.classification.value,
+                        "lcsc_part": dev.lcsc_part,
+                        "mpn": dev.mpn,
+                        "is_virtual": dev.is_virtual,
+                        "default_value": dev.attributes.get("value"),
+                        "pins": [p.pin_number for p in sym.pins],
+                    }
+                )
+
+        if len(items) < limit:
+            builtin_devices = builtin_lib.search(
+                query=query,
+                classification=cls_filter,
+                lcsc_part=lcsc_part,
+                limit=limit,
+            )
+            for dev in builtin_devices:
+                if dev.name in seen_names:
+                    continue
+                sym = builtin_lib.get_symbol(dev.symbol_uuid)
+                items.append(
+                    {
+                        "name": dev.name,
+                        "uuid": dev.uuid,
+                        "source": "builtin",
+                        "classification": dev.classification.value,
+                        "lcsc_part": dev.lcsc_part,
+                        "mpn": dev.mpn,
+                        "is_virtual": dev.is_virtual,
+                        "default_value": dev.attributes.get("value"),
+                        "pins": [p.pin_number for p in sym.pins],
+                    }
+                )
+                if len(items) >= limit:
+                    break
+
         return {"count": len(items), "parts": items}
+
+    def _tool_define_part(self, args: dict[str, Any]) -> dict[str, Any]:
+        name = str(args["name"]).strip()
+        designator_prefix = str(args.get("designator_prefix") or "U").strip()
+        classification = LIB_Classification(str(args.get("classification") or "IC").upper())
+        value = args.get("value")
+        lcsc_part = args.get("lcsc_part")
+        mpn = args.get("mpn")
+        manufacturer = args.get("manufacturer")
+        pins_spec = list(args["pins"])
+        footprint_template = args.get("footprint_template")
+        footprint_name_raw = args.get("footprint_name")
+        exposed_pad = bool(args.get("exposed_pad", False))
+        custom_pads_raw = args.get("custom_pads")
+        pin_map_raw = args.get("pin_map")
+        overwrite = bool(args.get("overwrite", False))
+
+        if footprint_template and custom_pads_raw:
+            raise ValidationError("Specify either footprint_template or custom_pads, not both.")
+        if not footprint_template and not custom_pads_raw:
+            raise ValidationError("Specify either footprint_template or custom_pads.")
+
+        symbol = build_grid_symbol(f"SYM_{name}", designator_prefix, pins_spec)
+
+        canonical_template: str | None = None
+        if footprint_template:
+            canonical_template = normalize_template_name(str(footprint_template))
+            fp_name = (
+                str(footprint_name_raw).strip()
+                if footprint_name_raw is not None
+                else f"{name}_{canonical_template}"
+            )
+            footprint = build_footprint_from_template(
+                canonical_template,
+                name=fp_name,
+                exposed_pad=exposed_pad,
+            )
+        else:
+            if exposed_pad:
+                raise ValidationError("exposed_pad is only supported with footprint_template.")
+            fp_name = (
+                str(footprint_name_raw).strip()
+                if footprint_name_raw is not None
+                else f"{name}_FP"
+            )
+            pads = [
+                LIB_FootprintPad(
+                    pad_number=str(p["pad_number"]).strip(),
+                    shape=PadShape(str(p.get("shape", "RECT")).upper()),
+                    pad_type=PadType(str(p.get("pad_type", "SMD")).upper()),
+                    x=float(p["x"]),
+                    y=float(p["y"]),
+                    width=float(p["width"]),
+                    height=float(p["height"]),
+                    drill_diameter=float(p.get("drill_diameter", 0.0)),
+                    layer=int(p.get("layer", 1)),
+                    rotation=float(p.get("rotation", 0.0)),
+                )
+                for p in custom_pads_raw
+            ]
+            xs: list[float] = []
+            ys: list[float] = []
+            for pad in pads:
+                xs.extend((pad.x - pad.width * 0.5, pad.x + pad.width * 0.5))
+                ys.extend((pad.y - pad.height * 0.5, pad.y + pad.height * 0.5))
+            courtyard = BBox(
+                min_x=round(min(xs) - 0.25, 4),
+                min_y=round(min(ys) - 0.25, 4),
+                max_x=round(max(xs) + 0.25, 4),
+                max_y=round(max(ys) + 0.25, 4),
+            )
+            footprint = LIB_Footprint(name=fp_name, pads=pads, courtyard=courtyard)
+            fp_issues = footprint.validate_footprint()
+            if fp_issues:
+                raise ValidationError(
+                    f"Invalid custom_pads footprint {fp_name!r}: {'; '.join(fp_issues)}",
+                    details={"issues": fp_issues},
+                )
+
+        if pin_map_raw is None:
+            pin_map = {pin.pin_number: pin.pin_number for pin in symbol.pins}
+        else:
+            pin_map = {str(k).strip(): str(v).strip() for k, v in pin_map_raw.items()}
+
+        attrs: dict[str, Any] = {}
+        if value is not None:
+            attrs["value"] = str(value)
+
+        device = LIB_Device(
+            name=name,
+            lcsc_part=str(lcsc_part).strip() if lcsc_part else None,
+            mpn=str(mpn).strip() if mpn else None,
+            manufacturer=str(manufacturer).strip() if manufacturer else None,
+            classification=classification,
+            symbol_uuid=symbol.uuid,
+            footprint_uuid=footprint.uuid,
+            pin_map=pin_map,
+            attributes=attrs,
+        )
+
+        # Validate device mapping on an isolated registry first before mutating shared state.
+        scratch = LIB_LibrariesList(include_standard_parts=False)
+        scratch.register_symbol(symbol)
+        scratch.register_footprint(footprint)
+        scratch.register_device(device)
+
+        with self._lib_lock:
+            if not overwrite:
+                try:
+                    self._custom_library.get_device(name)
+                except NotFoundError:
+                    pass
+                else:
+                    raise ConflictError(
+                        f"Custom part {name!r} already exists; set overwrite=true to replace it.",
+                        details={"name": name},
+                    )
+            backup = self._custom_library.export_library()
+            try:
+                self._custom_library.register_symbol(symbol, overwrite=overwrite)
+                self._custom_library.register_footprint(footprint, overwrite=overwrite)
+                registered_dev = self._custom_library.register_device(device, overwrite=overwrite)
+                self._save_custom_parts_locked()
+            except Exception:
+                self._custom_library = LIB_LibrariesList(include_standard_parts=False)
+                self._custom_library.import_library(backup, overwrite=True)
+                raise
+
+        return {
+            "ok": True,
+            "name": registered_dev.name,
+            "uuid": registered_dev.uuid,
+            "source": "custom",
+            "classification": registered_dev.classification.value,
+            "designator_prefix": symbol.designator_prefix,
+            "symbol_uuid": symbol.uuid,
+            "footprint_uuid": footprint.uuid,
+            "footprint_name": footprint.name,
+            "footprint_template": canonical_template,
+            "exposed_pad": exposed_pad,
+            "pin_count": len(symbol.pins),
+            "pad_count": len(footprint.pads),
+            "pins": [p.pin_number for p in symbol.pins],
+            "pads": [p.pad_number for p in footprint.pads],
+            "pin_map": dict(registered_dev.pin_map),
+            "lcsc_part": registered_dev.lcsc_part,
+            "mpn": registered_dev.mpn,
+            "manufacturer": registered_dev.manufacturer,
+            "persisted_path": str(self._custom_parts_path) if self._custom_parts_path else None,
+        }
 
     def _tool_inspect_project(self, args: dict[str, Any]) -> dict[str, Any]:
         path = Path(str(args["project_path"]))
@@ -316,12 +785,17 @@ class JlcEdaMcpServer:
         dst = Path(str(args["dst_path"]))
         target_format = str(args.get("target_format", "auto"))
         overwrite = bool(args.get("overwrite", False))
-        return convert_project(
+        report = convert_project(
             src,
             dst,
             target_format=None if target_format == "auto" else target_format,
             overwrite=overwrite,
         )
+        saved_fmt = str(report.get("target_format") or "")
+        return {
+            **report,
+            **_assess_desktop_import_path(dst, saved_fmt),
+        }
 
     def _tool_create_project(self, args: dict[str, Any]) -> dict[str, Any]:
         out_path = Path(str(args["output_path"]))
@@ -336,7 +810,17 @@ class JlcEdaMcpServer:
         target_format = str(args.get("target_format", "auto"))
         overwrite = bool(args.get("overwrite", False))
 
+        with self._lib_lock:
+            custom_lib_snapshot = self._custom_library.export_library()
+
         api = EdaAPI()
+        if (
+            custom_lib_snapshot.get("devices")
+            or custom_lib_snapshot.get("symbols")
+            or custom_lib_snapshot.get("footprints")
+        ):
+            api.lib_LibrariesList.import_library(custom_lib_snapshot, overwrite=True)
+
         info = api.dmt_Project.create_project(proj_name)
         sch = api.dmt_Project.create_schematic("Main")
         board_entry = api.dmt_Project.create_board("MainPCB", schematic_uuid=sch.uuid)
@@ -349,40 +833,163 @@ class JlcEdaMcpServer:
             auto_close=True,
         )
 
-        placed_sch: dict[str, Any] = {}
-        unassigned_parts: list[str] = []
-        for idx, spec in enumerate(components_spec):
+        # Resolve devices & symbols up front so dynamic 2.54 mm grid pitch prevents collisions.
+        resolved_specs: list[tuple[dict[str, Any], LIB_Device, LIB_Symbol]] = []
+        seen_designators: set[str] = set()
+        max_span_x = 0.0
+        max_span_y = 0.0
+        for spec in components_spec:
             designator = str(spec["designator"])
-            if designator in placed_sch:
+            if designator in seen_designators:
                 raise ValidationError(f"Duplicate designator: {designator}")
+            seen_designators.add(designator)
             part_name = str(spec["part"])
             value = spec.get("value")
             dev = api.lib_LibrariesList.standard_part_for_value(part_name, value)
+            sym = api.lib_LibrariesList.get_symbol(dev.symbol_uuid)
+            if sym.pins:
+                min_px = min(p.x for p in sym.pins)
+                max_px = max(p.x for p in sym.pins)
+                min_py = min(p.y for p in sym.pins)
+                max_py = max(p.y for p in sym.pins)
+            else:
+                min_px, max_px, min_py, max_py = -5.08, 5.08, -2.54, 2.54
+            span_x = (max_px - min_px) + 2.0 * SCH_STUB_LEN_MM
+            span_y = (max_py - min_py) + 2.0 * SCH_STUB_LEN_MM
+            if span_x > max_span_x:
+                max_span_x = span_x
+            if span_y > max_span_y:
+                max_span_y = span_y
+            resolved_specs.append((spec, dev, sym))
+
+        pitch_x = round(max(40.64, math.ceil((max_span_x + SCH_STUB_LEN_MM) / SCH_GRID_MM) * SCH_GRID_MM), 4)
+        pitch_y = round(max(40.64, math.ceil((max_span_y + SCH_STUB_LEN_MM) / SCH_GRID_MM) * SCH_GRID_MM), 4)
+
+        placed_sch: dict[str, SCH_PrimitiveComponent] = {}
+        unassigned_parts: list[str] = []
+        all_pin_positions: list[Point2D] = []
+        symbol_bodies: list[tuple[float, float, float, float]] = []
+
+        for idx, (spec, dev, sym) in enumerate(resolved_specs):
+            designator = str(spec["designator"])
+            value = spec.get("value")
             if not dev.lcsc_part and not dev.is_virtual:
                 unassigned_parts.append(designator)
-            sym = api.lib_LibrariesList.get_symbol(dev.symbol_uuid)
+            col = idx % 5
+            row = idx // 5
+            comp_x = round(8 * SCH_GRID_MM + col * pitch_x, 4)
+            comp_y = round(8 * SCH_GRID_MM + row * pitch_y, 4)
             comp = sch_doc.place_device(
                 dev,
                 sym,
                 designator,
-                x=20.0 + (idx % 5) * 30.0,
-                y=20.0 + (idx // 5) * 25.0,
+                x=comp_x,
+                y=comp_y,
                 value=str(value) if value is not None else None,
             )
             placed_sch[designator] = comp
+            for p in comp.pins:
+                all_pin_positions.append(comp.world_pin_position(p.pin_number))
+            body_box = _symbol_body_bounds(comp, sym)
+            if body_box is not None:
+                symbol_bodies.append(body_box)
 
+        placed_stub_ends: list[Point2D] = []
+        placed_wires: list[tuple[Point2D, Point2D]] = []
         connected: dict[tuple[str, str], str] = {}
         for conn in connections_spec:
             net_name = str(conn["net"])
-            flag_type = "GND" if net_name.upper() in {"GND", "AGND", "DGND", "PGND"} else "NET_LABEL"
+            flag_type = _classify_net_flag_type(net_name)
             for des, pin_num in conn["pins"]:
                 if des not in placed_sch:
                     raise NotFoundError(f"Component {des!r} not found for net {net_name!r}")
                 if (des, pin_num) in connected:
                     raise ValidationError(f"{des}.{pin_num} already assigned to {connected[des, pin_num]}")
                 connected[des, pin_num] = net_name
-                pos = placed_sch[des].world_pin_position(pin_num)
-                sch_doc.create_net_flag(net_name, pos.x, pos.y, flag_type=flag_type)
+                comp = placed_sch[des]
+                pin_pos = comp.world_pin_position(pin_num)
+
+                comp_pin_pts = [comp.world_pin_position(p.pin_number) for p in comp.pins]
+                px_span = (
+                    max(p.x for p in comp_pin_pts) - min(p.x for p in comp_pin_pts)
+                    if comp_pin_pts
+                    else 0.0
+                )
+                py_span = (
+                    max(p.y for p in comp_pin_pts) - min(p.y for p in comp_pin_pts)
+                    if comp_pin_pts
+                    else 0.0
+                )
+                if len(comp_pin_pts) > 1 and px_span <= 1e-6:
+                    preferred_dirs = [(-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)]
+                elif (
+                    len(comp_pin_pts) > 1
+                    and py_span <= 1e-6
+                    and any(abs(p.x - comp.x) <= 1e-6 and abs(p.y - comp.y) <= 1e-6 for p in comp_pin_pts)
+                ):
+                    preferred_dirs = [(0.0, -1.0), (0.0, 1.0), (-1.0, 0.0), (1.0, 0.0)]
+                else:
+                    dx = pin_pos.x - comp.x
+                    dy = pin_pos.y - comp.y
+                    if abs(dx) >= abs(dy):
+                        primary_dir = (1.0 if dx >= 0.0 else -1.0, 0.0)
+                    else:
+                        primary_dir = (0.0, 1.0 if dy >= 0.0 else -1.0)
+                    preferred_dirs = [primary_dir]
+                    for d in ((-1.0, 0.0), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)):
+                        if d not in preferred_dirs:
+                            preferred_dirs.append(d)
+
+                def _stub_is_clear(candidate_end: Point2D) -> bool:
+                    for other_pin in all_pin_positions:
+                        if distance_point_to_point(other_pin, pin_pos) <= 1e-4:
+                            continue
+                        if distance_point_to_segment(other_pin, pin_pos, candidate_end) <= 0.1:
+                            return False
+                    for prev_end in placed_stub_ends:
+                        if distance_point_to_point(candidate_end, prev_end) <= 0.1:
+                            return False
+                    for wa, wb in placed_wires:
+                        if distance_segment_to_segment(pin_pos, candidate_end, wa, wb) <= 0.1:
+                            return False
+                    for box in symbol_bodies:
+                        if _segment_hits_box(pin_pos, candidate_end, box):
+                            return False
+                    return True
+
+                chosen_end: Point2D | None = None
+                for ux, uy in preferred_dirs:
+                    cand = Point2D(
+                        x=round(pin_pos.x + ux * SCH_STUB_LEN_MM, 4),
+                        y=round(pin_pos.y + uy * SCH_STUB_LEN_MM, 4),
+                    )
+                    if _stub_is_clear(cand):
+                        chosen_end = cand
+                        break
+                if chosen_end is None:
+                    for mult in (3, 4, 5, 6, 8):
+                        ext_len = mult * SCH_GRID_MM
+                        for ux, uy in preferred_dirs:
+                            cand = Point2D(
+                                x=round(pin_pos.x + ux * ext_len, 4),
+                                y=round(pin_pos.y + uy * ext_len, 4),
+                            )
+                            if _stub_is_clear(cand):
+                                chosen_end = cand
+                                break
+                        if chosen_end is not None:
+                            break
+                if chosen_end is None:
+                    ux, uy = preferred_dirs[0]
+                    chosen_end = Point2D(
+                        x=round(pin_pos.x + ux * SCH_STUB_LEN_MM, 4),
+                        y=round(pin_pos.y + uy * SCH_STUB_LEN_MM, 4),
+                    )
+
+                placed_stub_ends.append(chosen_end)
+                placed_wires.append((pin_pos, chosen_end))
+                sch_doc.create_wire([pin_pos, chosen_end], net_name=net_name)
+                sch_doc.create_net_flag(net_name, chosen_end.x, chosen_end.y, flag_type=flag_type)
 
         eco_summary = api.sync_schematic_to_pcb(auto_place_missing=True)
 
@@ -411,7 +1018,17 @@ class JlcEdaMcpServer:
 
         route_report = None
         if do_auto_route:
-            route_report = auto_route_board(pcb_doc, AutoRouteConfig()).model_dump(mode="json")
+            min_pitch = _detect_min_component_pad_pitch(pcb_doc)
+            if min_pitch is not None and min_pitch <= 0.65 + 1e-6:
+                route_cfg = AutoRouteConfig(
+                    grid_mm=0.10,
+                    trace_width_mm=0.1524,
+                    clearance_mm=0.1524,
+                    max_ripup_passes=5,
+                )
+            else:
+                route_cfg = AutoRouteConfig()
+            route_report = auto_route_board(pcb_doc, route_cfg).model_dump(mode="json")
 
         erc_report = SCH_DRC().check(sch_doc, lib_registry=api.lib_LibrariesList)
         drc_report = PCB_DRC().check(pcb_doc)
@@ -429,6 +1046,7 @@ class JlcEdaMcpServer:
             "name": proj_name,
             "output_path": str(saved_path),
             "format": saved_format,
+            **_assess_desktop_import_path(saved_path, saved_format),
             "eco": eco_summary,
             "unassigned_lcsc_parts": unassigned_parts,
             "auto_place": place_report,
@@ -669,9 +1287,125 @@ class JlcEdaMcpServer:
         finally:
             project.close_project()
 
+    def _local_library_search(
+        self,
+        query: str = "",
+        lcsc_part: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        clean_q = str(query or "").strip()
+        clean_lcsc = str(lcsc_part).strip() if lcsc_part else None
+        if not clean_q and not clean_lcsc:
+            return []
+        res = self._tool_search_parts(
+            {"query": clean_q, "lcsc_part": clean_lcsc, "limit": max(1, int(limit))}
+        )
+        return list(res.get("parts") or [])
+
     def _tool_live_desktop(self, args: dict[str, Any]) -> dict[str, Any]:
         action = str(args["action"])
         timeout = float(args.get("timeout", 10.0))
+        fallback_to_local = bool(args.get("fallback_to_local", True))
+
+        if action == "search_library":
+            query = str(args.get("query") or "")
+            lcsc_part = args.get("lcsc_part")
+            kind = str(args.get("kind") or "device")
+            limit = int(args.get("limit") or 10)
+            if not query.strip() and not (isinstance(lcsc_part, str) and lcsc_part.strip()):
+                raise ValidationError("search_library requires non-empty query or lcsc_part.")
+            guidance = (
+                "Use local_matches for offline design, or define custom parts with "
+                "jlceda_define_part and generate/sync via jlceda_create_project + sync_project."
+            )
+            with LiveEdaClient(base_url=self._bridge_url, token=self._token, timeout=timeout) as client:
+                try:
+                    res = client.search_library(
+                        query,
+                        lcsc_part=lcsc_part,
+                        kind=kind,  # type: ignore[arg-type]
+                        limit=limit,
+                    )
+                except BridgeError as exc:
+                    if exc.code == "BRIDGE_UNAUTHORIZED" or not fallback_to_local:
+                        raise
+                    return {
+                        "ok": False,
+                        "supported": False,
+                        "fallback_recommended": True,
+                        "fallback_used": True,
+                        "fallback_reason": exc.message,
+                        "kind": kind,
+                        "items": [],
+                        "local_matches": self._local_library_search(query, lcsc_part, limit),
+                        "guidance": guidance,
+                    }
+            if (res.get("fallback_recommended") or not res.get("ok")) and fallback_to_local:
+                return {
+                    **res,
+                    "fallback_used": True,
+                    "local_matches": self._local_library_search(query, lcsc_part, limit),
+                    "guidance": guidance,
+                }
+            return {**res, "fallback_used": False}
+
+        if action == "place_component":
+            domain = str(args.get("domain") or "pcb")
+            component = args.get("component")
+            lcsc_part = args.get("lcsc_part")
+            query = args.get("query")
+            x = float(args.get("x", 0.0))
+            y = float(args.get("y", 0.0))
+            rotation = float(args.get("rotation", 0.0))
+            layer = int(args.get("layer", 1))
+            designator = args.get("designator")
+            value = args.get("value")
+            if component is None and not (isinstance(lcsc_part, str) and lcsc_part.strip()) and not (
+                isinstance(query, str) and query.strip()
+            ):
+                raise ValidationError("place_component requires component, lcsc_part, or query.")
+            search_hint = str(query or (component.get("name") if isinstance(component, dict) else "") or "")
+            guidance = (
+                "Define any missing custom part with jlceda_define_part, create a .epro2 project "
+                "inside LCEDA-Pro\\projects\\ via jlceda_create_project, then sync to the live canvas "
+                "with jlceda_live_desktop(action='sync_project')."
+            )
+            with LiveEdaClient(base_url=self._bridge_url, token=self._token, timeout=timeout) as client:
+                try:
+                    res = client.place_native_component(
+                        domain=domain,  # type: ignore[arg-type]
+                        component=component,
+                        lcsc_part=lcsc_part,
+                        query=query,
+                        x=x,
+                        y=y,
+                        rotation=rotation,
+                        layer=layer,
+                        designator=designator,
+                        value=value,
+                    )
+                except BridgeError as exc:
+                    if exc.code == "BRIDGE_UNAUTHORIZED" or not fallback_to_local:
+                        raise
+                    return {
+                        "placed": False,
+                        "primitiveId": None,
+                        "designator": designator,
+                        "name": search_hint or None,
+                        "fallback_recommended": True,
+                        "fallback_used": True,
+                        "reason": exc.message,
+                        "local_matches": self._local_library_search(search_hint, lcsc_part, 5),
+                        "guidance": guidance,
+                    }
+            if (res.get("fallback_recommended") or not res.get("placed")) and fallback_to_local:
+                return {
+                    **res,
+                    "fallback_used": True,
+                    "local_matches": self._local_library_search(search_hint, lcsc_part, 5),
+                    "guidance": guidance,
+                }
+            return {**res, "fallback_used": False}
 
         with LiveEdaClient(base_url=self._bridge_url, token=self._token, timeout=timeout) as client:
             if action == "health":
@@ -880,9 +1614,58 @@ class JlcEdaMcpServer:
             return
 
 
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            enc = getattr(stream, "encoding", None)
+            reconf = getattr(stream, "reconfigure", None)
+            if callable(reconf) and (not enc or enc.lower() != "utf-8"):
+                reconf(encoding="utf-8", errors="replace")
+        except Exception:
+            continue
+
+
+def _wait_and_stop_server(
+    server: Any,
+    *,
+    stop_event: threading.Event | None = None,
+    poll_interval: float = 0.2,
+) -> None:
+    event = stop_event if stop_event is not None else threading.Event()
+    wait_timeout = max(0.01, float(poll_interval))
+    previous_handlers: dict[int, Any] = {}
+
+    if threading.current_thread() is threading.main_thread():
+        signals_to_hook: list[int] = [signal.SIGINT, signal.SIGTERM]
+        if hasattr(signal, "SIGBREAK"):
+            signals_to_hook.append(int(getattr(signal, "SIGBREAK")))
+
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            event.set()
+
+        for sig in signals_to_hook:
+            try:
+                previous_handlers[sig] = signal.signal(sig, _handle_signal)
+            except (ValueError, OSError):
+                continue
+
+    try:
+        while not event.is_set():
+            event.wait(timeout=wait_timeout)
+    except KeyboardInterrupt:
+        event.set()
+    finally:
+        for sig, prev in previous_handlers.items():
+            try:
+                signal.signal(sig, prev)
+            except (ValueError, OSError):
+                continue
+        server.stop()
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Standalone console entrypoint (`jlceda-mcp` / `python -m jlceda.mcp_server`)."""
-    parser = argparse.ArgumentParser(description="jlceda standard MCP JSON-RPC 2.0 stdio server")
+    parser = argparse.ArgumentParser(description="jlceda standard MCP JSON-RPC 2.0 server")
     parser.add_argument(
         "--bridge-url",
         default=_DEFAULT_BRIDGE_URL,
@@ -893,6 +1676,53 @@ def main(argv: Sequence[str] | None = None) -> int:
         default=None,
         help="Optional Bearer token (defaults to JLCEDA_BRIDGE_TOKEN env var).",
     )
+    parser.add_argument(
+        "--http",
+        action="store_true",
+        help="Launch Streamable HTTP MCP server instead of stdio.",
+    )
+    parser.add_argument(
+        "--host",
+        default="127.0.0.1",
+        help="Bind host address for --http mode (loopback only unless --allow-remote is set).",
+    )
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=8766,
+        help="TCP port for --http mode (0..65535; 0 assigns an ephemeral port).",
+    )
+    parser.add_argument(
+        "--path",
+        default="/mcp",
+        help="HTTP endpoint path for --http mode (default: /mcp).",
+    )
+    parser.add_argument(
+        "--auth-token",
+        default=os.environ.get("JLCEDA_MCP_TOKEN"),
+        help="Bearer token for --http mode (defaults to JLCEDA_MCP_TOKEN env var; auto-generated if omitted).",
+    )
+    parser.add_argument(
+        "--no-auth",
+        action="store_true",
+        help="Disable Bearer authentication on loopback --http (rejected with --allow-remote).",
+    )
+    parser.add_argument(
+        "--allow-remote",
+        action="store_true",
+        help="Allow binding --http to non-loopback host addresses (requires authentication).",
+    )
+    parser.add_argument(
+        "--custom-parts-file",
+        default=os.environ.get("JLCEDA_CUSTOM_PARTS_PATH"),
+        help="Optional JSON file path to persist custom parts defined via jlceda_define_part.",
+    )
+    parser.add_argument(
+        "--json",
+        dest="as_json",
+        action="store_true",
+        help="Emit newline-delimited JSON lifecycle events on --http startup and shutdown.",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--print-config", action="store_true", help="Print mcpServers JSON for this interpreter.")
     modes.add_argument(
@@ -901,18 +1731,139 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Print available MCP tool schemas as JSON and exit.",
     )
     ns = parser.parse_args(list(argv) if argv is not None else None)
+
+    if ns.no_auth and ns.allow_remote:
+        parser.error("Cannot combine --no-auth with --allow-remote.")
+
     try:
-        server = JlcEdaMcpServer(bridge_url=ns.bridge_url, token=ns.token)
+        server = JlcEdaMcpServer(
+            bridge_url=ns.bridge_url,
+            token=ns.token,
+            custom_parts_path=ns.custom_parts_file,
+        )
     except ValueError as exc:
         parser.error(str(exc))
-    if ns.list_tools or ns.print_config:
-        payload = server.list_tools() if ns.list_tools else server.client_config()
+    except JlcEdaError as exc:
+        _configure_stdio_utf8()
+        sys.stderr.write(f"Error [{exc.code}]: {exc.message}\n")
+        sys.stderr.flush()
+        return 1
+
+    if ns.list_tools:
         sys.stdout.buffer.write(
-            (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            (json.dumps(server.list_tools(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
         )
         sys.stdout.buffer.flush()
         return 0
-    server.run_stdio()
+
+    if not ns.http:
+        if ns.print_config:
+            sys.stdout.buffer.write(
+                (json.dumps(server.client_config(), ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            )
+            sys.stdout.buffer.flush()
+            return 0
+        server.run_stdio()
+        return 0
+
+    if not (0 <= ns.port <= 65535):
+        parser.error(f"--port must be an integer in [0, 65535], got {ns.port}")
+
+    effective_auth_token: str | None = None
+    if not ns.no_auth and ns.auth_token is not None:
+        stripped_auth = ns.auth_token.strip()
+        if not stripped_auth:
+            parser.error("--auth-token must not be empty or whitespace-only.")
+        effective_auth_token = stripped_auth
+
+    from jlceda.mcp_http import JlcEdaHttpMcpServer
+
+    http_server: JlcEdaHttpMcpServer | None = None
+    try:
+        http_server = JlcEdaHttpMcpServer(
+            server,
+            host=ns.host,
+            port=ns.port,
+            path=ns.path,
+            auth_token=effective_auth_token,
+            require_auth=not ns.no_auth,
+            allow_remote=ns.allow_remote,
+        )
+        if ns.print_config:
+            payload = server.http_client_config(
+                url=http_server.mcp_url,
+                require_auth=not ns.no_auth,
+            )
+            sys.stdout.buffer.write(
+                (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            )
+            sys.stdout.buffer.flush()
+            return 0
+        bound_url = http_server.start()
+        bound_port = http_server.port
+        mcp_url = http_server.mcp_url
+    except ValueError as exc:
+        if http_server is not None:
+            http_server.stop()
+        parser.error(str(exc))
+    except (JlcEdaError, OSError) as exc:
+        if http_server is not None:
+            http_server.stop()
+        _configure_stdio_utf8()
+        sys.stderr.write(f"Error: {exc}\n")
+        sys.stderr.flush()
+        return 1
+
+    auto_generated = http_server.require_auth and effective_auth_token is None
+    _configure_stdio_utf8()
+    try:
+        if ns.as_json:
+            event_payload: dict[str, Any] = {
+                "event": "listening",
+                "url": bound_url,
+                "mcp_url": mcp_url,
+                "host": http_server.host,
+                "port": bound_port,
+                "path": http_server.path,
+                "auth_enabled": http_server.require_auth,
+            }
+            if auto_generated and http_server.auth_token:
+                event_payload["generated_auth_token"] = http_server.auth_token
+            print(json.dumps(event_payload, ensure_ascii=False), flush=True)
+        else:
+            auth_label = "enabled (Bearer)" if http_server.require_auth else "disabled (--no-auth)"
+            print(f"jlceda Streamable HTTP MCP listening at {bound_url}")
+            print(f"  MCP Endpoint: {mcp_url}")
+            print(f"  Health:       {bound_url}/health")
+            print(f"  Auth:         {auth_label}")
+            if auto_generated and http_server.auth_token:
+                print(
+                    f"  Bearer Token: {http_server.auth_token} "
+                    "(one-time generated token; pass via Authorization: Bearer <token>)"
+                )
+            if ns.custom_parts_file:
+                print(f"  Custom Parts: {ns.custom_parts_file}")
+            print("Press Ctrl+C to stop.", flush=True)
+
+        _wait_and_stop_server(http_server)
+    except BaseException:
+        http_server.stop()
+        raise
+
+    if ns.as_json:
+        print(
+            json.dumps(
+                {
+                    "event": "stopped",
+                    "url": bound_url,
+                    "mcp_url": mcp_url,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+    else:
+        print(f"jlceda Streamable HTTP MCP stopped ({mcp_url}).", flush=True)
     return 0
 
 

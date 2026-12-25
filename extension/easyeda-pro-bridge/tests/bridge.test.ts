@@ -4,7 +4,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import vm from "node:vm";
 
-import { pollOnceReverseCommand } from "../src/canvas";
+import { executeCanvasCommand, pollOnceReverseCommand } from "../src/canvas";
 import { maskToken, normalizeBridgeUrl, normalizeToken } from "../src/config";
 import {
   BRIDGE_STATUS_TOAST_ID,
@@ -1210,5 +1210,332 @@ describe("structural parity & compiled bundle safety", () => {
         `Built bundle edaEsbuildExportName missing function ${fnName}`,
       );
     }
+  });
+
+  test("re-evaluating built dist/index.js reuses the same global BridgeRuntime singleton", async () => {
+    const extRoot = path.resolve(process.cwd());
+    const distPath = path.join(extRoot, "dist", "index.js");
+    const bundleCode = fs.readFileSync(distPath, "utf-8");
+
+    const harness = createMockEdaHarness();
+    const sandbox: Record<string, unknown> = {
+      console,
+      setTimeout,
+      clearTimeout,
+      URL,
+      Blob: typeof Blob !== "undefined" ? Blob : undefined,
+      btoa,
+      Uint8Array,
+      TextEncoder,
+      TextDecoder,
+      eda: harness.eda,
+      fetch: async () => new Promise<Response>(() => undefined),
+    };
+    sandbox.globalThis = sandbox;
+
+    // Evaluation 1: start reverse sync
+    vm.runInNewContext(bundleCode, sandbox);
+    const mod1 = sandbox.edaEsbuildExportName as Record<string, (...args: unknown[]) => unknown>;
+    mod1.startReverseSync();
+    await flushMicrotasks(2);
+    const snap1 = mod1.showBridgeStatus() as { reverseSyncRunning: boolean };
+    assert.equal(snap1.reverseSyncRunning, true);
+
+    // Evaluation 2 in same global context (simulating EasyEDA Pro re-running IIFE on menu click)
+    vm.runInNewContext(bundleCode, sandbox);
+    const mod2 = sandbox.edaEsbuildExportName as Record<string, (...args: unknown[]) => unknown>;
+    const snap2 = mod2.showBridgeStatus() as { reverseSyncRunning: boolean };
+    assert.equal(snap2.reverseSyncRunning, true);
+
+    // Stopping via evaluation 2 must stop evaluation 1's active reverse sync loop
+    mod2.stopReverseSync();
+    const snap1After = mod1.showBridgeStatus() as {
+      reverseSyncRunning: boolean;
+      state: string;
+    };
+    assert.equal(snap1After.reverseSyncRunning, false);
+    assert.equal(snap1After.state, "disconnected");
+  });
+});
+
+describe("native library search & component placement canvas commands", () => {
+  test("search_native_library handles lcsc_part, batchSearchDevices limit clamping, search fallback, footprint/symbol, and errors", async () => {
+    const batchCalls: Array<{ queries: Array<{ wd: string; limit?: number }> }> = [];
+    const searchCalls: unknown[][] = [];
+    const fpSearchCalls: unknown[][] = [];
+    const symSearchCalls: unknown[][] = [];
+    let batchMode: "ok" | "empty" | "throw" = "ok";
+    let offlineThrow = false;
+
+    const mockEda = {
+      lib_LibrariesList: {
+        getSystemLibraryUuid: async () => "sys-lib-uuid-123",
+      },
+      lib_Device: {
+        getByLcscIds: async (lcscId: string) => {
+          if (offlineThrow) {
+            throw new Error("UNSUPPORTED: offline mode");
+          }
+          return { uuid: "dev-c25804", name: "R_0603", supplierId: lcscId };
+        },
+        batchSearchDevices: async (opts: { queries: Array<{ wd: string; limit?: number }> }) => {
+          batchCalls.push(opts);
+          if (batchMode === "throw") {
+            throw new Error("DOCUMENT_NOT_READY");
+          }
+          if (batchMode === "empty") {
+            return [];
+          }
+          return [
+            {
+              wd: opts.queries[0].wd,
+              total: 1,
+              devices: [
+                {
+                  uuid: "dev-batch-1",
+                  title: "10k 0603",
+                  displayTitle: "R_0603_10k",
+                  description: "10k resistor",
+                  attributes: { Value: "10k", "Supplier Part": "C25804" },
+                  symbol: { uuid: "sym-1", title: "R", displayTitle: "R" },
+                  footprint: { uuid: "fp-1", title: "0603", displayTitle: "0603" },
+                },
+              ],
+            },
+          ];
+        },
+        search: async (...args: unknown[]) => {
+          searchCalls.push(args);
+          if (offlineThrow) {
+            throw new Error("DOCUMENT_NOT_READY");
+          }
+          return [{ uuid: "dev-search-1", name: "R_0603_FALLBACK" }];
+        },
+      },
+      lib_Footprint: {
+        search: async (...args: unknown[]) => {
+          fpSearchCalls.push(args);
+          return [{ uuid: "fp-qfn24", name: "QFN-24" }];
+        },
+      },
+      lib_Symbol: {
+        search: async (...args: unknown[]) => {
+          symSearchCalls.push(args);
+          return [{ uuid: "sym-opamp", name: "LM358" }];
+        },
+      },
+    } as unknown as EDA;
+
+    const deps: BridgeRuntimeDeps = { getEda: () => mockEda };
+
+    // 1. LCSC exact lookup injects libraryUuid
+    const lcscRes = (await executeCanvasCommand(
+      { id: "s1", action: "search_native_library", params: { lcsc_part: "C25804", kind: "device" } },
+      deps,
+    )) as { ok: boolean; supported: boolean; items: Array<Record<string, unknown>> };
+    assert.equal(lcscRes.ok, true);
+    assert.equal(lcscRes.supported, true);
+    assert.equal(lcscRes.items.length, 1);
+    assert.equal(lcscRes.items[0].uuid, "dev-c25804");
+    assert.equal(lcscRes.items[0].libraryUuid, "sys-lib-uuid-123");
+
+    // 2. Query with limit <= 10 uses batchSearchDevices (clamped 1..10) & injects libraryUuid + name
+    const batchRes = (await executeCanvasCommand(
+      { id: "s2", action: "search_native_library", params: { query: "10k 0603", limit: 5 } },
+      deps,
+    )) as { ok: boolean; items: Array<Record<string, unknown>> };
+    assert.equal(batchRes.ok, true);
+    assert.equal(batchCalls.length, 1);
+    assert.equal(batchCalls[0].queries[0].limit, 5);
+    assert.equal(batchRes.items[0].libraryUuid, "sys-lib-uuid-123");
+    assert.equal(batchRes.items[0].name, "R_0603_10k");
+
+    // 3. Query with limit > 10 bypasses batchSearchDevices and uses lib_Device.search
+    const bigRes = (await executeCanvasCommand(
+      { id: "s3", action: "search_native_library", params: { query: "0603", limit: 15 } },
+      deps,
+    )) as { ok: boolean; items: Array<Record<string, unknown>> };
+    assert.equal(bigRes.ok, true);
+    assert.equal(batchCalls.length, 1);
+    assert.equal(searchCalls.length, 1);
+    assert.equal(searchCalls[0][4], 15);
+    assert.equal(bigRes.items[0].libraryUuid, "sys-lib-uuid-123");
+
+    // 4. batchSearchDevices throws -> falls back to lib_Device.search
+    batchMode = "throw";
+    const fallbackRes = (await executeCanvasCommand(
+      { id: "s4", action: "search_native_library", params: { query: "0603", limit: 4 } },
+      deps,
+    )) as { ok: boolean; items: Array<Record<string, unknown>> };
+    assert.equal(fallbackRes.ok, true);
+    assert.equal(searchCalls.length, 2);
+    assert.equal(fallbackRes.items[0].uuid, "dev-search-1");
+
+    // 5. Footprint and symbol search
+    const fpRes = (await executeCanvasCommand(
+      { id: "s5", action: "search_native_library", params: { query: "QFN", kind: "footprint", limit: 6 } },
+      deps,
+    )) as { ok: boolean; items: Array<Record<string, unknown>> };
+    assert.equal(fpRes.ok, true);
+    assert.equal(fpSearchCalls[0][3], 6);
+    assert.equal(fpRes.items[0].libraryUuid, "sys-lib-uuid-123");
+
+    const symRes = (await executeCanvasCommand(
+      { id: "s6", action: "search_native_library", params: { query: "LM358", kind: "symbol", limit: 7 } },
+      deps,
+    )) as { ok: boolean; items: Array<Record<string, unknown>> };
+    assert.equal(symRes.ok, true);
+    assert.equal(symSearchCalls[0][4], 7);
+    assert.equal(symRes.items[0].libraryUuid, "sys-lib-uuid-123");
+
+    // 6. Host offline / DOCUMENT_NOT_READY error does NOT throw, returns fallback_recommended=true
+    offlineThrow = true;
+    const errRes = (await executeCanvasCommand(
+      { id: "s7", action: "search_native_library", params: { query: "R", limit: 5 } },
+      deps,
+    )) as { ok: boolean; supported: boolean; fallback_recommended: boolean; error: string; items: unknown[] };
+    assert.equal(errRes.ok, false);
+    assert.equal(errRes.supported, false);
+    assert.equal(errRes.fallback_recommended, true);
+    assert.match(errRes.error, /DOCUMENT_NOT_READY/);
+    assert.deepEqual(errRes.items, []);
+  });
+
+  test("place_native_component validates documentType, places SCH/PCB using native coords, and handles errors", async () => {
+    let activeDocType = 1;
+    const schCreated: unknown[][] = [];
+    const schModified: unknown[][] = [];
+    const pcbCreated: unknown[][] = [];
+    const pcbModified: unknown[][] = [];
+
+    const mockEda = {
+      dmt_SelectControl: {
+        getCurrentDocumentInfo: async () => ({ documentType: activeDocType, uuid: "doc-1", tabId: "tab-1" }),
+      },
+      lib_LibrariesList: {
+        getSystemLibraryUuid: async () => "sys-lib-uuid-999",
+      },
+      lib_Device: {
+        getByLcscIds: async (id: string) => ({ uuid: "dev-lcsc-1", name: "R_0603", supplierId: id }),
+      },
+      sch_PrimitiveComponent: {
+        create: async (...args: unknown[]) => {
+          schCreated.push(args);
+          return {
+            getState_PrimitiveId: () => "sch-prim-1",
+            getState_Designator: () => "U?",
+            getState_Name: () => "R_0603",
+            getState_X: () => args[1],
+            getState_Y: () => args[2],
+          };
+        },
+        modify: async (...args: unknown[]) => {
+          schModified.push(args);
+          return true;
+        },
+        get: async (id: string) => ({
+          getState_PrimitiveId: () => id,
+          getState_Designator: () => "R10",
+          getState_Name: () => "R_0603",
+          getState_X: () => 100,
+          getState_Y: () => 200,
+        }),
+      },
+      pcb_PrimitiveComponent: {
+        create: async (...args: unknown[]) => {
+          pcbCreated.push(args);
+          return {
+            primitiveId: "pcb-prim-1",
+            designator: "U?",
+            name: "R_0603",
+            x: args[2],
+            y: args[3],
+          };
+        },
+        modify: async (...args: unknown[]) => {
+          pcbModified.push(args);
+          return true;
+        },
+        get: async (id: string) => ({
+          primitiveId: id,
+          designator: "R10",
+          name: "R_0603",
+          x: 1000,
+          y: 2000,
+        }),
+      },
+    } as unknown as EDA;
+
+    const deps: BridgeRuntimeDeps = { getEda: () => mockEda };
+
+    // 1. Mismatch document type (SCH active while placing PCB)
+    const wrongDoc = (await executeCanvasCommand(
+      {
+        id: "p1",
+        action: "place_native_component",
+        params: { domain: "pcb", lcsc_part: "C25804", x: 1000, y: 2000 },
+      },
+      deps,
+    )) as { placed: boolean; fallback_recommended: boolean; reason: string; current_document_type: number };
+    assert.equal(wrongDoc.placed, false);
+    assert.equal(wrongDoc.fallback_recommended, true);
+    assert.equal(wrongDoc.reason, "wrong_document_type");
+    assert.equal(wrongDoc.current_document_type, 1);
+
+    // 2. Place in SCH using getState_* instance + modify designator/value
+    const schRes = (await executeCanvasCommand(
+      {
+        id: "p2",
+        action: "place_native_component",
+        params: {
+          domain: "sch",
+          lcsc_part: "C25804",
+          x: 100,
+          y: 200,
+          rotation: 90,
+          designator: "R10",
+          value: "10k",
+        },
+      },
+      deps,
+    )) as { placed: boolean; primitiveId: string; designator: string; name: string; x: number; y: number };
+    assert.equal(schRes.placed, true);
+    assert.equal(schRes.primitiveId, "sch-prim-1");
+    assert.equal(schRes.designator, "R10");
+    assert.equal(schRes.x, 100);
+    assert.equal(schRes.y, 200);
+    assert.equal((schCreated[0][0] as Record<string, unknown>).libraryUuid, "sys-lib-uuid-999");
+    assert.equal(schCreated[0][1], 100);
+    assert.equal(schCreated[0][2], 200);
+    assert.equal(schCreated[0][4], 90);
+    assert.equal(schModified.length, 1);
+
+    // 3. Switch to PCB document (3) and place in PCB
+    activeDocType = 3;
+    const pcbRes = (await executeCanvasCommand(
+      {
+        id: "p3",
+        action: "place_native_component",
+        params: {
+          domain: "pcb",
+          component: { uuid: "dev-direct-1" },
+          x: 1000,
+          y: 2000,
+          layer: 2,
+          rotation: 180,
+          designator: "R10",
+        },
+      },
+      deps,
+    )) as { placed: boolean; primitiveId: string; designator: string; x: number; y: number };
+    assert.equal(pcbRes.placed, true);
+    assert.equal(pcbRes.primitiveId, "pcb-prim-1");
+    assert.equal(pcbRes.designator, "R10");
+    assert.equal((pcbCreated[0][0] as Record<string, unknown>).libraryUuid, "sys-lib-uuid-999");
+    assert.equal(pcbCreated[0][1], 2);
+    assert.equal(pcbCreated[0][2], 1000);
+    assert.equal(pcbCreated[0][3], 2000);
+    assert.equal(pcbCreated[0][4], 180);
+    assert.equal(pcbModified.length, 1);
   });
 });

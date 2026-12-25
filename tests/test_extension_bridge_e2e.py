@@ -18,7 +18,10 @@ from typing import Any
 import pytest
 
 from jlceda import EdaAPI
+from jlceda.live.client import LiveEdaClient
+from jlceda.live.models import mm_to_pcb_mil, mm_to_sch_coord
 from jlceda.sys.rpc_server import SYS_RpcServer
+from tests.live_stub import LiveDesktopStub
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 EXT_DIR = REPO_ROOT / "extension" / "easyeda-pro-bridge"
@@ -385,3 +388,159 @@ main().catch((err) => {
             if proc.poll() is None:
                 proc.kill()
                 proc.communicate(timeout=3.0)
+
+
+def test_live_client_search_library_and_place_native_component_e2e() -> None:
+    with LiveDesktopStub() as stub:
+        stub.omit_library_uuid_in_search = True
+        with LiveEdaClient(base_url=stub.url, coord_unit="mm", timeout=5.0) as client:
+            # 1. Search device by LCSC part -> injects libraryUuid
+            res_lcsc = client.search_library(lcsc_part="C25804", kind="device")
+            assert res_lcsc["ok"] is True
+            assert res_lcsc["supported"] is True
+            assert res_lcsc["fallback_recommended"] is False
+            assert res_lcsc["kind"] == "device"
+            assert len(res_lcsc["items"]) == 1
+            assert res_lcsc["items"][0]["uuid"] == "dev-r-0603"
+            assert res_lcsc["items"][0]["libraryUuid"] == stub.system_library_uuid
+
+            # 2. Search device by query (limit <= 10 uses batchSearchDevices path)
+            res_query = client.search_library("0603", kind="device", limit=5)
+            assert res_query["ok"] is True
+            assert len(res_query["items"]) >= 2
+            assert all(item["libraryUuid"] == stub.system_library_uuid for item in res_query["items"])
+
+            # 3. Search device by query (limit > 10 uses lib_Device.search path)
+            res_large = client.search_library("0603", kind="device", limit=15)
+            assert res_large["ok"] is True
+            assert len(res_large["items"]) >= 2
+            assert all(item["libraryUuid"] == stub.system_library_uuid for item in res_large["items"])
+
+            # 4. Footprint & symbol search
+            res_fp = client.search_library("QFN", kind="footprint", limit=5)
+            assert res_fp["ok"] is True
+            assert res_fp["items"][0]["uuid"] == "fp-qfn24"
+            assert res_fp["items"][0]["libraryUuid"] == stub.system_library_uuid
+
+            res_sym = client.search_library("AMS1117", kind="symbol", limit=5)
+            assert res_sym["ok"] is True
+            assert res_sym["items"][0]["uuid"] == "sym-ams1117"
+            assert res_sym["items"][0]["libraryUuid"] == stub.system_library_uuid
+
+            # 5. Offline library mode degrades gracefully
+            stub.set_offline_library(True, raises=True)
+            res_offline = client.search_library("0603", kind="device")
+            assert res_offline["ok"] is False
+            assert res_offline["supported"] is False
+            assert res_offline["fallback_recommended"] is True
+            assert res_offline["items"] == []
+            assert res_offline["error"] is not None
+            stub.set_offline_library(False, raises=False)
+
+            # 6. Place on PCB (active tab is PCB = 3) with mm -> mil conversion
+            placed_pcb = client.place_native_component(
+                domain="pcb",
+                lcsc_part="C25804",
+                x=25.4,
+                y=12.7,
+                rotation=90.0,
+                layer=1,
+                designator="R1",
+                value="10k",
+            )
+            assert placed_pcb["placed"] is True
+            assert placed_pcb["fallback_recommended"] is False
+            assert placed_pcb["designator"] == "R1"
+            pcb_comp = stub.active_pcb_doc.components[placed_pcb["primitiveId"]]
+            assert pcb_comp["x"] == pytest.approx(mm_to_pcb_mil(25.4), abs=1e-4)
+            assert pcb_comp["y"] == pytest.approx(mm_to_pcb_mil(12.7), abs=1e-4)
+            assert pcb_comp["otherProperty"]["Value"] == "10k"
+
+            # 7. Attempting SCH placement while PCB tab is active -> wrong_document_type
+            wrong_doc = client.place_native_component(
+                domain="sch",
+                lcsc_part="C25804",
+                x=25.4,
+                y=25.4,
+            )
+            assert wrong_doc["placed"] is False
+            assert wrong_doc["fallback_recommended"] is True
+            assert wrong_doc["reason"] == "wrong_document_type"
+
+            # 8. Switch to SCH document and place with mm -> 10-mil SCH coord conversion
+            client.activate_document("tab-sch-1")
+            placed_sch = client.place_native_component(
+                domain="sch",
+                query="AMS1117",
+                x=25.4,
+                y=50.8,
+                rotation=0.0,
+                designator="U1",
+                value="3.3V",
+            )
+            assert placed_sch["placed"] is True
+            assert placed_sch["designator"] == "U1"
+            sch_comp = stub.active_sch_page.components[placed_sch["primitiveId"]]
+            assert sch_comp["x"] == pytest.approx(mm_to_sch_coord(25.4), abs=1e-4)
+            assert sch_comp["y"] == pytest.approx(mm_to_sch_coord(50.8), abs=1e-4)
+            assert sch_comp["otherProperty"]["Value"] == "3.3V"
+
+        # 9. coord_unit="native" passes coordinates unchanged
+        with LiveEdaClient(base_url=stub.url, coord_unit="native", timeout=5.0) as native_client:
+            native_client.activate_document("tab-pcb-1")
+            placed_native = native_client.place_native_component(
+                domain="pcb",
+                lcsc_part="C14663",
+                x=1500.0,
+                y=2500.0,
+                designator="C1",
+            )
+            assert placed_native["placed"] is True
+            pcb_c1 = stub.active_pcb_doc.components[placed_native["primitiveId"]]
+            assert pcb_c1["x"] == pytest.approx(1500.0)
+            assert pcb_c1["y"] == pytest.approx(2500.0)
+
+
+def test_live_client_legacy_extension_fallback_e2e() -> None:
+    with LiveDesktopStub() as stub:
+        stub.unsupported_canvas_actions = {"search_native_library", "place_native_component"}
+        with LiveEdaClient(base_url=stub.url, coord_unit="mm", timeout=5.0) as client:
+            res_dev = client.search_library(lcsc_part="C25804", kind="device")
+            assert res_dev["ok"] is True
+            assert res_dev["items"][0]["uuid"] == "dev-r-0603"
+
+            res_fp = client.search_library("SOT", kind="footprint", limit=5)
+            assert res_fp["ok"] is True
+            assert res_fp["items"][0]["uuid"] == "fp-sot223"
+
+            res_sym = client.search_library("C_0603", kind="symbol", limit=5)
+            assert res_sym["ok"] is True
+            assert res_sym["items"][0]["uuid"] == "sym-c-0603"
+
+            placed_pcb = client.place_native_component(
+                domain="pcb",
+                lcsc_part="C25804",
+                x=10.0,
+                y=20.0,
+                designator="R9",
+                value="4.7k",
+            )
+            assert placed_pcb["placed"] is True
+            assert placed_pcb["designator"] == "R9"
+            comp_pcb = stub.active_pcb_doc.components[placed_pcb["primitiveId"]]
+            assert comp_pcb["x"] == pytest.approx(mm_to_pcb_mil(10.0), abs=1e-4)
+            assert comp_pcb["y"] == pytest.approx(mm_to_pcb_mil(20.0), abs=1e-4)
+
+            client.activate_document("tab-sch-1")
+            placed_sch = client.place_native_component(
+                domain="sch",
+                query="LED_0603",
+                x=5.08,
+                y=10.16,
+                designator="D1",
+            )
+            assert placed_sch["placed"] is True
+            assert placed_sch["designator"] == "D1"
+            comp_sch = stub.active_sch_page.components[placed_sch["primitiveId"]]
+            assert comp_sch["x"] == pytest.approx(mm_to_sch_coord(5.08), abs=1e-4)
+            assert comp_sch["y"] == pytest.approx(mm_to_sch_coord(10.16), abs=1e-4)

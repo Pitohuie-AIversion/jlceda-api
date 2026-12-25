@@ -8,13 +8,14 @@
 2. 将生成的 `jlceda` 配置合并到 AI 客户端的本地 stdio 服务列表，刷新或重启。已有的其他服务请保留。
 3. 对 AI 说「用 jlceda_verify_manifest 检查接口，再查 LED_0603 和 R_0603 的引脚」。看到 `190/190` 和器件引脚后，按[示例生成并检查 LED 板](docs/MCP_AI_GUIDE.md#3-生成第一块板)。
 
-[AI / MCP 指南](docs/MCP_AI_GUIDE.md)包含 Antigravity、Cursor、Claude Desktop、Cherry Studio 和 VS Code 的配置说明。MCP 提供 **16 个工作流工具和 2 个只读资源**，SDK 的 **190 项接口**可通过工具查询。MCP 默认保留已有输出文件。
+[AI / MCP 指南](docs/MCP_AI_GUIDE.md)与 [AI Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md)包含 Antigravity、Codex、Cursor、Claude Desktop、Cherry Studio、VS Code（stdio）以及 Dify、Coze、n8n、OpenAI/Claude SDK、LangGraph（`jlceda mcp --http` Streamable HTTP + Bearer 鉴权）的完整接入配方与通用 System Prompt。MCP 提供 **17 个工作流工具和 2 个只读资源**（支持通过 `jlceda_define_part` 与 **25 个 IPC-7351 封装模板**定义自定义器件，或使用内置 **20 个标准器件**），SDK 的 **190 项接口**可通过工具查询。MCP 默认保留已有输出文件。
 
 ## 使用入口
 
 | 我想做什么 | 从这里开始 |
 | --- | --- |
 | 跑通第一个工程 | [安装](#安装)后运行 [LED 示例](examples/led_board.py) |
+| 接入 AI Agent / 复制提示词与 HTTP 配置 | [AI / MCP 指南](docs/MCP_AI_GUIDE.md) · [Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md) |
 | 检查已有工程、转换格式或导出生产资料 | [工程操作指南](docs/USAGE.md) |
 | 自动布线、拼板、导出 STEP 或估算 BOM 成本 | [PCB 操作示例](docs/USAGE.md#自动布线拼板与成本估算) |
 | 连接桌面客户端 | [下载插件 v0.1.5](extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.5.eext) · [安装、连接与排错](extension/easyeda-pro-bridge/README.md) |

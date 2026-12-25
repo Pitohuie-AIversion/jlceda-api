@@ -1142,7 +1142,7 @@ def cmd_live_export(
 
 
 def run_serve_loop(
-    server: SYS_RpcServer,
+    server: Any,
     *,
     stop_event: threading.Event | None = None,
     poll_interval: float = 0.2,
@@ -1329,28 +1329,198 @@ def cmd_mcp(
         envvar="JLCEDA_BRIDGE_TOKEN",
         help="Optional Bearer token for the desktop RPC bridge.",
     ),
+    http: bool = typer.Option(
+        False,
+        "--http",
+        help="Launch Streamable HTTP MCP server instead of stdio.",
+    ),
+    host: str = typer.Option(
+        "127.0.0.1",
+        "--host",
+        "-H",
+        help="Bind host address for --http mode (loopback only unless --allow-remote is set).",
+    ),
+    port: int = typer.Option(
+        8766,
+        "--port",
+        "-p",
+        min=0,
+        max=65535,
+        help="TCP port for --http mode (0..65535; 0 assigns an ephemeral port).",
+    ),
+    path: str = typer.Option(
+        "/mcp",
+        "--path",
+        help="HTTP endpoint path for --http mode.",
+    ),
+    auth_token: str | None = typer.Option(
+        None,
+        "--auth-token",
+        envvar="JLCEDA_MCP_TOKEN",
+        help="Bearer token for --http mode (auto-generated if omitted unless --no-auth).",
+    ),
+    no_auth: bool = typer.Option(
+        False,
+        "--no-auth",
+        help="Disable Bearer authentication on loopback --http (rejected with --allow-remote).",
+    ),
+    allow_remote: bool = typer.Option(
+        False,
+        "--allow-remote",
+        help="Allow binding --http to non-loopback host addresses (requires authentication).",
+    ),
+    custom_parts_file: Path | None = typer.Option(
+        None,
+        "--custom-parts-file",
+        envvar="JLCEDA_CUSTOM_PARTS_PATH",
+        help="Optional JSON file path to persist custom parts defined via jlceda_define_part.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Emit newline-delimited JSON lifecycle events on --http startup and shutdown.",
+    ),
     print_config: bool = typer.Option(
         False, "--print-config", help="Print mcpServers JSON for this interpreter and exit."
     ),
     list_tools: bool = typer.Option(
         False,
         "--list-tools",
-        help="Print available MCP tool schemas as JSON and exit without starting stdio.",
+        help="Print available MCP tool schemas as JSON and exit without starting the server.",
     ),
 ) -> None:
-    """Start the pure-Python standard MCP JSON-RPC 2.0 server over stdio."""
+    """Start the pure-Python standard MCP JSON-RPC 2.0 server over stdio or Streamable HTTP."""
     from jlceda.mcp_server import JlcEdaMcpServer
 
-    try:
-        server = JlcEdaMcpServer(bridge_url=bridge_url, token=token)
-    except ValueError as exc:
-        raise typer.BadParameter(str(exc)) from exc
     if list_tools and print_config:
         raise typer.BadParameter("Choose either --list-tools or --print-config.")
-    if list_tools or print_config:
-        _emit_json(server.list_tools() if list_tools else server.client_config())
+    if no_auth and allow_remote:
+        raise typer.BadParameter("Cannot combine --no-auth with --allow-remote.")
+
+    try:
+        server = JlcEdaMcpServer(
+            bridge_url=bridge_url,
+            token=token,
+            custom_parts_path=custom_parts_file,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if list_tools:
+        _emit_json(server.list_tools())
         return
-    server.run_stdio()
+
+    if not http:
+        if print_config:
+            _emit_json(server.client_config())
+            return
+        server.run_stdio()
+        return
+
+    effective_auth_token: str | None = None
+    if not no_auth and auth_token is not None:
+        stripped_auth = auth_token.strip()
+        if not stripped_auth:
+            _console(stderr=True).print(
+                "[red]Error: --auth-token must not be empty or whitespace-only.[/red]"
+            )
+            raise typer.Exit(code=1)
+        effective_auth_token = stripped_auth
+
+    from jlceda.mcp_http import JlcEdaHttpMcpServer
+
+    http_server: JlcEdaHttpMcpServer | None = None
+    try:
+        http_server = JlcEdaHttpMcpServer(
+            server,
+            host=host,
+            port=port,
+            path=path,
+            auth_token=effective_auth_token,
+            require_auth=not no_auth,
+            allow_remote=allow_remote,
+        )
+        if print_config:
+            _emit_json(
+                server.http_client_config(
+                    url=http_server.mcp_url,
+                    require_auth=not no_auth,
+                )
+            )
+            return
+        bound_url = http_server.start()
+        bound_port = http_server.port
+        mcp_url = http_server.mcp_url
+    except JlcEdaError as exc:
+        if http_server is not None:
+            http_server.stop()
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except ValueError as exc:
+        if http_server is not None:
+            http_server.stop()
+        raise typer.BadParameter(str(exc)) from exc
+    except OSError as exc:
+        if http_server is not None:
+            http_server.stop()
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    auto_generated = http_server.require_auth and effective_auth_token is None
+    _configure_utf8_streams()
+    try:
+        if as_json:
+            payload: dict[str, Any] = {
+                "event": "listening",
+                "url": bound_url,
+                "mcp_url": mcp_url,
+                "host": http_server.host,
+                "port": bound_port,
+                "path": http_server.path,
+                "auth_enabled": http_server.require_auth,
+            }
+            if auto_generated and http_server.auth_token:
+                payload["generated_auth_token"] = http_server.auth_token
+            print(json.dumps(payload, ensure_ascii=False), flush=True)
+        else:
+            auth_label = "enabled (Bearer)" if http_server.require_auth else "disabled (--no-auth)"
+            console = _console()
+            console.print(f"[green]jlceda Streamable HTTP MCP listening[/green] at {bound_url}")
+            print(f"  MCP Endpoint: {mcp_url}", flush=True)
+            print(f"  Health:       {bound_url}/health", flush=True)
+            print(f"  Auth:         {auth_label}", flush=True)
+            if auto_generated and http_server.auth_token:
+                print(
+                    f"  Bearer Token: {http_server.auth_token} "
+                    "(one-time generated token; pass via Authorization: Bearer <token>)",
+                    flush=True,
+                )
+            if custom_parts_file is not None:
+                print(f"  Custom Parts: {custom_parts_file}", flush=True)
+            print("Press Ctrl+C to stop.", flush=True)
+
+        run_serve_loop(http_server)
+    except BaseException:
+        http_server.stop()
+        raise
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "event": "stopped",
+                    "url": bound_url,
+                    "mcp_url": mcp_url,
+                },
+                ensure_ascii=False,
+            ),
+            flush=True,
+        )
+    else:
+        print(f"jlceda Streamable HTTP MCP stopped ({mcp_url}).", flush=True)
 
 
 if __name__ == "__main__":

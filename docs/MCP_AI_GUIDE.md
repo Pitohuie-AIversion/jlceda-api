@@ -1,8 +1,8 @@
 # 让 AI 操作嘉立创 EDA 工程
 
-[返回首页](../README.md) · [工程操作指南](USAGE.md) · [桌面插件](../extension/easyeda-pro-bridge/README.md) · [Python 接口目录](INTERFACE_CATALOG.md)
+[返回首页](../README.md) · [AI Agent 接入与提示词指南](AGENT_ONBOARDING.md) · [工程操作指南](USAGE.md) · [桌面插件](../extension/easyeda-pro-bridge/README.md) · [Python 接口目录](INTERFACE_CATALOG.md)
 
-先让 AI 生成一个本地工程，再按需要连接桌面画布。离线流程可以建板、运行 ERC 和 DRC、导出制造文件。只有读写已打开的桌面画布需要 `jlceda serve` 和 `.eext` 插件。
+先让 AI 生成一个本地工程，再按需要连接桌面画布。离线流程可以建板、运行 ERC 和 DRC、自定义器件并导出制造文件。只有读写已打开的桌面画布需要 `jlceda serve` 和 `.eext` 插件。如需直接复制的通用 AI System Prompt / Skill 模板，以及 Dify、Coze、n8n、OpenAI SDK、Claude SDK、LangGraph、Cherry Studio 等客户端的完整接入配方，请先阅读 [AI Agent 接入与提示词指南](AGENT_ONBOARDING.md)。
 
 ## 1. 生成适合本机的配置
 
@@ -30,23 +30,38 @@ jlceda mcp --list-tools
 
 Python 版会使用虚拟环境的 Python 可执行文件和 `["-m", "jlceda.mcp_server"]`。若已将 `jlceda-mcp` 加入客户端的 `PATH`，也可直接将它设为 `command`，不传参数。
 
-## 2. 添加本地 stdio 服务
+## 2. 添加本地 stdio 或 Streamable HTTP 服务
 
-选择 **stdio**。客户端会自行启动进程。已有其他服务时，只合并 `jlceda` 这一项并保留原有配置。只支持远程 HTTP 的客户端无法直接使用这个本地服务。
+### 本地 stdio 模式
+
+选择 **stdio**。客户端会自行启动进程。已有其他服务时，只合并 `jlceda` 这一项并保留原有配置。
 
 | 客户端 | 如何填写 |
 | --- | --- |
 | [Antigravity](https://antigravity.google/docs/mcp/) | 在自定义 MCP 服务配置 `mcp_config.json` 的 `mcpServers` 下加入 `jlceda` |
+| [Codex](https://developers.openai.com/codex/mcp) | 在 `%USERPROFILE%\.codex\config.toml` 中追加 `[mcp_servers.jlceda]`（详见[接入指南](AGENT_ONBOARDING.md#42-codex)） |
 | [Cursor](https://cursor.com/docs/context/mcp) | 在 MCP 设置中编辑 `mcp.json`。项目配置可放在 `.cursor/mcp.json`，个人绝对路径不建议提交到仓库 |
 | [Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers) | 打开 Settings → Developer → Edit Config，合并 `mcpServers`，保存并完全退出后重启 |
 | [Cherry Studio](https://docs.cherry-ai.com/advanced-basic/mcp/config) | 手动新增 stdio 服务。命令栏填可执行文件路径，参数栏按顺序逐项填 `args`，路径本身不加 JSON 引号 |
 | [VS Code](https://code.visualstudio.com/docs/agent-customization/mcp-servers) | 在 `.vscode/mcp.json` 中将顶层键改为 `servers`，在 `jlceda` 内加入 `"type": "stdio"`，保留原来的 `command` 与 `args` |
 
+### Streamable HTTP 模式
+
+对于 Dify、Coze、n8n、OpenAI SDK、Claude SDK、LangGraph 或 Cherry Studio HTTP 等通过远程/HTTP 协议接入的客户端，可直接启动内置的纯 Python Streamable HTTP MCP 服务：
+
+```powershell
+jlceda mcp --http --host 127.0.0.1 --port 8766
+```
+
+- 端点地址为 `http://127.0.0.1:8766/mcp`，默认开启 **Bearer Token 鉴权**（自动生成高强度随机令牌并在启动时打印一次，也可通过 `--auth-token` 或 `JLCEDA_MCP_TOKEN` 指定）。
+- 客户端需携带请求头 `Authorization: Bearer <token>`；`GET /health` 仅用于存活探针，不暴露令牌。
+- 完整的 Dify / Coze / n8n / OpenAI / Claude / LangGraph / Cherry Studio HTTP 配置配方及安全参数（`--allow-remote`、`--custom-parts-file` 等）见 [AI Agent 接入与提示词指南](AGENT_ONBOARDING.md#2-streamable-http-mcp-启动与安全指南)。
+
 界面会随版本变化。保存后刷新工具列表，或重启客户端。以下请求可检查连接，不会改动本地工程。
 
 > 调用 jlceda_verify_manifest，告诉我 verified_entries、total_entries 和 stubs。再用 jlceda_search_parts 查 LED_0603，列出引脚号。
 
-正常返回 `190/190` 和空的 `stubs`。服务发布 **16 个工具、2 个只读资源**。190 是 SDK 的设计接口数量，工具按工作流程组合这些接口。客户端如果只显示工具，仍然可以完成下面的任务。
+正常返回 `190/190` 和空的 `stubs`。服务发布 **17 个工具、2 个只读资源**（含 `jlceda_define_part` 自定义器件工具与 **25 个 IPC-7351 封装模板**）。190 是 SDK 的设计接口数量，工具按工作流程组合这些接口。客户端如果只显示工具，仍然可以完成下面的任务。
 
 ## 3. 生成第一块板
 
@@ -79,7 +94,9 @@ Python 版会使用虚拟环境的 Python 可执行文件和 `["-m", "jlceda.mcp
 
 **采购前核对料号**。通过 MCP 改变标准阻容感器件的标称值时，按内置目录匹配封装和值。没有匹配项的器件会列入 `unassigned_lcsc_parts`，不会沿用默认值的料号。请核对实物的额定值、封装、容差和料号。
 
-**文件与格式**。路径由 MCP 进程在本机解析，推荐使用绝对路径。默认 `overwrite=false`，制造输出选新目录或空目录。建板、布线、调长和拼板用 `.epro` 默认保存 SDK 归档，用 `.epro2` 保存原生 V3。要创建原生 V2，使用 `.epro` 并指定 `target_format="epro"`。转换工具的 `auto` 会按源文件和目标后缀判断，交付前建议显式指定格式并复查。`.eprj2` 和 `.eprj3` 仅作为输入，详见[工程格式与转换](USAGE.md#工程格式与转换)。
+**文件与格式（含桌面端 `allowed-roots` 提示）**。路径由 MCP 进程在本机解析，推荐使用绝对路径。默认 `overwrite=false`，制造输出选新目录或空目录。建板、布线、调长和拼板用 `.epro` 默认保存 SDK 归档，用 `.epro2` 保存原生 V3。要创建原生 V2，使用 `.epro` 并指定 `target_format="epro"`。转换工具的 `auto` 会按源文件和目标后缀判断，交付前建议显式指定格式并复查。`.eprj2` 和 `.eprj3` 仅作为输入，详见[工程格式与转换](USAGE.md#工程格式与转换)。
+
+若计划将生成的 `.epro2` 导入嘉立创 EDA 专业版 `4.1.128` 桌面端，请将输出路径保存到允许的工程目录下：`%USERPROFILE%\Documents\LCEDA-Pro\projects\`（或 `example-projects\`）。桌面端 `/api/client/readFileSync` 会拒绝外部路径并返回 `outside-allowed-roots`；`jlceda_create_project` 与 `jlceda_convert_project` 的返回值中也会包含 `desktop_import_ready`、`recommended_desktop_dir` 和 `desktop_path_hint` 字段供 Agent 自动判断。
 
 ## 4. 连接正在运行的桌面画布
 
@@ -102,7 +119,8 @@ jlceda mcp --bridge-url http://127.0.0.1:8766 --print-config
 | --- | --- |
 | `jlceda_catalog` | 用 `domain`、`query`、`limit` 筛选 SDK 接口，返回签名与说明 |
 | `jlceda_verify_manifest` | 检查接口、参数签名和 AST 空桩 |
-| `jlceda_search_parts` | 用 `query`、`classification`、`lcsc_part` 搜索标准库，返回器件名、引脚、料号 |
+| `jlceda_search_parts` | 用 `query`、`classification`、`lcsc_part` 搜索标准库与自定义器件库，返回器件名、引脚、料号与来源（`builtin` / `custom`） |
+| `jlceda_define_part` | 定义自定义 IC、模块或接插件：指定引脚电气属性与 **25 个 IPC-7351 `footprint_template`**（如 `SOIC-8`、`QFN-24`、`LQFP-48`，支持 `exposed_pad`）或 `custom_pads` |
 | `jlceda_inspect_project` | 输入 `project_path`，查看格式、导入警告数、页、板和层数 |
 | `jlceda_convert_project` | 指定 `src_path`、`dst_path` 和 `target_format`，格式可选 `jlceda`、`epro`、`epro2`、`auto` |
 | `jlceda_create_project` | 见上面的 LED 示例。支持 2、4、6 层板 |
@@ -115,7 +133,7 @@ jlceda mcp --bridge-url http://127.0.0.1:8766 --print-config
 | `jlceda_export_and_verify_mfg` | 导出 Gerber、钻孔、BOM、CPL 和网表报告并做 DFM。`verify_only=true` 时仅需指定已有 `output_dir` |
 | `jlceda_export_step` | 输出 STEP AP214，默认板厚 1.6 mm，可排除器件简化模型 |
 | `jlceda_quote_bom` | 按 `boards_qty` 离线估价，选填 `output_csv`。未计价料号另行核实 |
-| `jlceda_live_desktop` | 读取连接与当前工程，查询 `selected`、发送 `toast`、`sync_project`、`run_drc`，或用 `export` 写入 `output_path` |
+| `jlceda_live_desktop` | 读取连接与当前工程，支持 `selected`、`toast`、`sync_project`、`search_library`、`place_component`、`run_drc`，或用 `export` 写入 `output_path` |
 
 资源 `jlceda://catalog` 返回完整接口清单，`jlceda://status` 返回版本、清单状态、桥接地址和是否已配置令牌。
 

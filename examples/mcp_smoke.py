@@ -19,7 +19,7 @@ async def run(command: list[str]) -> None:
         async with Client(server, mode=mode, read_timeout_seconds=30) as client:
             tools = (await client.list_tools()).tools
             resources = (await client.list_resources()).resources
-            assert len(tools) == 16 and len(resources) == 2
+            assert len(tools) == 17 and len(resources) == 2
             assert not (await client.list_resource_templates()).resource_templates
             status = await client.read_resource("jlceda://status")
             assert json.loads(status.contents[0].text)["manifest_ok"]

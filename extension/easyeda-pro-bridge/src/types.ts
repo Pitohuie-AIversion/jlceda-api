@@ -98,6 +98,33 @@ export interface ManifestCheckResult {
   [key: string]: unknown;
 }
 
+export interface NormalizedLibrarySearchItem {
+  uuid: string;
+  libraryUuid?: string;
+  name?: string;
+  [key: string]: unknown;
+}
+
+export interface SearchNativeLibraryResult {
+  ok: boolean;
+  supported: boolean;
+  fallback_recommended?: boolean;
+  error?: string;
+  items: NormalizedLibrarySearchItem[];
+}
+
+export interface PlaceNativeComponentResult {
+  placed: boolean;
+  primitiveId?: string | null;
+  designator?: string | null;
+  name?: string | null;
+  x?: number;
+  y?: number;
+  fallback_recommended?: boolean;
+  reason?: string;
+  current_document_type?: number | null;
+}
+
 export function getDefaultEda(): EDA | undefined {
   if (typeof eda !== "undefined" && eda) {
     return eda;

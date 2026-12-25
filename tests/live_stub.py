@@ -312,6 +312,81 @@ def _default_system_catalog() -> list[dict[str, Any]]:
     ]
 
 
+def _default_footprint_catalog() -> list[dict[str, Any]]:
+    lib_uuid = "sys-lib-uuid-0001"
+    return [
+        {
+            "uuid": "fp-0603",
+            "libraryUuid": lib_uuid,
+            "ordinal": 1,
+            "name": "R0603",
+            "description": "0603 SMD Resistor Footprint",
+            "updateTimestamp": 1700000000,
+            "ascription": "system",
+            "lastModifiedBy": "lcsc",
+        },
+        {
+            "uuid": "fp-sot223",
+            "libraryUuid": lib_uuid,
+            "ordinal": 2,
+            "name": "SOT-223",
+            "description": "SOT-223 LDO Footprint",
+            "updateTimestamp": 1700000000,
+            "ascription": "system",
+            "lastModifiedBy": "lcsc",
+        },
+        {
+            "uuid": "fp-qfn24",
+            "libraryUuid": lib_uuid,
+            "ordinal": 3,
+            "name": "QFN-24_4x4",
+            "description": "QFN-24 0.5mm pitch",
+            "updateTimestamp": 1700000000,
+            "ascription": "system",
+            "lastModifiedBy": "lcsc",
+        },
+    ]
+
+
+def _default_symbol_catalog() -> list[dict[str, Any]]:
+    lib_uuid = "sys-lib-uuid-0001"
+    return [
+        {
+            "uuid": "sym-r-0603",
+            "libraryUuid": lib_uuid,
+            "ordinal": 1,
+            "name": "R_0603",
+            "type": 2,
+            "description": "Resistor Symbol",
+            "updateTimestamp": 1700000000,
+            "ascription": "system",
+            "lastModifiedBy": "lcsc",
+        },
+        {
+            "uuid": "sym-c-0603",
+            "libraryUuid": lib_uuid,
+            "ordinal": 2,
+            "name": "C_0603",
+            "type": 2,
+            "description": "Capacitor Symbol",
+            "updateTimestamp": 1700000000,
+            "ascription": "system",
+            "lastModifiedBy": "lcsc",
+        },
+        {
+            "uuid": "sym-ams1117",
+            "libraryUuid": lib_uuid,
+            "ordinal": 3,
+            "name": "AMS1117-3.3",
+            "type": 2,
+            "description": "LDO Voltage Regulator",
+            "updateTimestamp": 1700000000,
+            "ascription": "system",
+            "lastModifiedBy": "lcsc",
+        },
+    ]
+
+
 class _ApiNamespace:
     """Simple attribute namespace resolved by ``invoke_api``."""
 
@@ -356,6 +431,8 @@ class LiveDesktopStub:
         self.custom_pcb_drc_groups: list[dict[str, Any]] | None = None
         self.offline_library: bool = False
         self.offline_library_raises: bool = False
+        self.batch_search_unsupported: bool = False
+        self.unsupported_canvas_actions: set[str] = set()
         self.omit_library_uuid_in_search: bool = False
         self.sch_pdf_unsupported: bool = False
         self.stale_modify_returns: bool = False
@@ -372,6 +449,8 @@ class LiveDesktopStub:
         self.project_description = "Deterministic EasyEDA Pro 4.1.128 Stub Project"
         self.system_library_uuid = "sys-lib-uuid-0001"
         self.catalog_devices: list[dict[str, Any]] = _default_system_catalog()
+        self.catalog_footprints: list[dict[str, Any]] = _default_footprint_catalog()
+        self.catalog_symbols: list[dict[str, Any]] = _default_symbol_catalog()
 
         self.schematics: dict[str, dict[str, Any]] = {}
         self.sch_pages: dict[str, _StubSchematicPage] = {}
@@ -592,6 +671,8 @@ class LiveDesktopStub:
         args_dict = dict(params or {})
         with self._lock:
             self.executed_actions.append((action, args_dict))
+            if action in self.unsupported_canvas_actions:
+                raise ValueError(f"Unsupported canvas action: {action}")
             if action == "ping":
                 return {"ok": True, "client": "easyeda-pro-stub", "has_eda": True}
             if action == "toast":
@@ -669,6 +750,10 @@ class LiveDesktopStub:
                 if exported is None:
                     raise ValueError("Export returned empty result")
                 return exported
+            if action == "search_native_library":
+                return self._canvas_search_native_library(args_dict)
+            if action == "place_native_component":
+                return self._canvas_place_native_component(args_dict)
             if action == "batch":
                 if _in_batch:
                     raise ValueError("Nested batch action is forbidden")
@@ -947,6 +1032,282 @@ class LiveDesktopStub:
             or q in str(dev.get("footprintName", "")).lower()
         ]
         return matches[: max(1, int(items_of_page))]
+
+    def _lib_batch_search_devices(self, options: dict[str, Any]) -> list[dict[str, Any]]:
+        if self.offline_library or self.batch_search_unsupported:
+            raise RuntimeError("UNSUPPORTED: batchSearchDevices is unavailable in offline mode")
+        raw_queries = options.get("queries") if isinstance(options, dict) else []
+        if not isinstance(raw_queries, list):
+            return []
+        groups: list[dict[str, Any]] = []
+        for q_entry in raw_queries[:100]:
+            if not isinstance(q_entry, dict):
+                continue
+            wd = str(q_entry.get("wd") or "").strip()
+            if not wd:
+                continue
+            raw_limit = int(q_entry.get("limit") or 3)
+            clamped_limit = max(1, min(10, raw_limit))
+            offset = max(0, min(1000, int(q_entry.get("offset") or 0)))
+            q_lower = wd.lower()
+            all_hits = [
+                dev
+                for dev in self.catalog_devices
+                if q_lower in str(dev.get("name", "")).lower()
+                or q_lower in str(dev.get("lcscPart", "")).lower()
+                or q_lower in str(dev.get("footprintName", "")).lower()
+            ]
+            sliced = all_hits[offset : offset + clamped_limit]
+            if not sliced:
+                continue
+            devices_out: list[dict[str, Any]] = []
+            for dev in sliced:
+                item: dict[str, Any] = {
+                    "uuid": dev["uuid"],
+                    "title": dev["name"],
+                    "displayTitle": dev["name"],
+                    "description": str(dev.get("description") or ""),
+                    "attributes": dict(dev.get("otherProperty") or {}),
+                    "symbol": {
+                        "uuid": dev.get("symbolUuid", ""),
+                        "title": dev.get("symbolName", ""),
+                        "displayTitle": dev.get("symbolName", ""),
+                    }
+                    if dev.get("symbolUuid")
+                    else None,
+                    "footprint": {
+                        "uuid": dev.get("footprintUuid", ""),
+                        "title": dev.get("footprintName", ""),
+                        "displayTitle": dev.get("footprintName", ""),
+                    }
+                    if dev.get("footprintUuid")
+                    else None,
+                }
+                if not self.omit_library_uuid_in_search and dev.get("libraryUuid"):
+                    item["libraryUuid"] = dev["libraryUuid"]
+                devices_out.append(item)
+            groups.append({"wd": wd, "total": len(all_hits), "devices": devices_out})
+        return groups
+
+    def _lib_footprint_search(
+        self,
+        key: str,
+        library_uuid: str | None = None,
+        classification: Any = None,
+        items_of_page: int = 20,
+        page: int = 1,
+    ) -> list[dict[str, Any]]:
+        if self.offline_library:
+            if self.offline_library_raises:
+                raise RuntimeError("LIB_OFFLINE_UNSUPPORTED")
+            return []
+        q = key.strip().lower()
+        matches = [
+            self._lib_format_item(fp)
+            for fp in self.catalog_footprints
+            if not q
+            or q in str(fp.get("name", "")).lower()
+            or q in str(fp.get("description", "")).lower()
+        ]
+        return matches[: max(1, int(items_of_page))]
+
+    def _lib_symbol_search(
+        self,
+        key: str,
+        library_uuid: str | None = None,
+        classification: Any = None,
+        symbol_type: Any = None,
+        items_of_page: int = 20,
+        page: int = 1,
+    ) -> list[dict[str, Any]]:
+        if self.offline_library:
+            if self.offline_library_raises:
+                raise RuntimeError("LIB_OFFLINE_UNSUPPORTED")
+            return []
+        q = key.strip().lower()
+        matches = [
+            self._lib_format_item(sym)
+            for sym in self.catalog_symbols
+            if not q
+            or q in str(sym.get("name", "")).lower()
+            or q in str(sym.get("description", "")).lower()
+        ]
+        return matches[: max(1, int(items_of_page))]
+
+    def _canvas_search_native_library(self, params: dict[str, Any]) -> dict[str, Any]:
+        query = str(params.get("query") or "").strip()
+        lcsc_part = str(params.get("lcsc_part") or "").strip()
+        kind = str(params.get("kind") or "device").strip().lower()
+        limit = int(params.get("limit") or 10)
+        if kind not in {"device", "footprint", "symbol"}:
+            return {
+                "ok": False,
+                "supported": False,
+                "fallback_recommended": True,
+                "error": f"Unsupported library search kind: {kind}",
+                "items": [],
+            }
+        if not query and not lcsc_part:
+            return {
+                "ok": False,
+                "supported": False,
+                "fallback_recommended": True,
+                "error": "query or lcsc_part is required",
+                "items": [],
+            }
+        try:
+            sys_lib = self.system_library_uuid
+            raw_items: list[dict[str, Any]] = []
+            if kind == "device":
+                if lcsc_part:
+                    found = self._lib_get_by_lcsc_ids(lcsc_part, sys_lib)
+                    if isinstance(found, list):
+                        raw_items = [dict(x) for x in found if isinstance(x, dict)]
+                    elif isinstance(found, dict):
+                        raw_items = [dict(found)]
+                else:
+                    used_batch = False
+                    if limit <= 10:
+                        try:
+                            batch_limit = max(1, min(10, limit))
+                            groups = self._lib_batch_search_devices(
+                                {"queries": [{"wd": query, "limit": batch_limit}]}
+                            )
+                            for grp in groups:
+                                for dev in grp.get("devices") or []:
+                                    if isinstance(dev, dict):
+                                        raw_items.append(dict(dev))
+                            if raw_items:
+                                used_batch = True
+                        except Exception:
+                            used_batch = False
+                    if not used_batch:
+                        raw_items = self._lib_search(query, sys_lib, None, None, limit, 1)
+            elif kind == "footprint":
+                raw_items = self._lib_footprint_search(query or lcsc_part, sys_lib, None, limit, 1)
+            else:
+                raw_items = self._lib_symbol_search(
+                    query or lcsc_part, sys_lib, None, None, limit, 1
+                )
+
+            normalized: list[dict[str, Any]] = []
+            for entry in raw_items[:limit]:
+                item = dict(entry)
+                if not item.get("libraryUuid"):
+                    item["libraryUuid"] = sys_lib
+                if "name" not in item and (item.get("displayTitle") or item.get("title")):
+                    item["name"] = item.get("displayTitle") or item.get("title")
+                normalized.append(item)
+            return {"ok": True, "supported": True, "items": normalized}
+        except Exception as exc:
+            return {
+                "ok": False,
+                "supported": False,
+                "fallback_recommended": True,
+                "error": str(exc),
+                "items": [],
+            }
+
+    def _canvas_place_native_component(self, params: dict[str, Any]) -> dict[str, Any]:
+        domain = str(params.get("domain") or "pcb").strip().lower()
+        if domain not in {"sch", "pcb"}:
+            return {
+                "placed": False,
+                "fallback_recommended": True,
+                "reason": f"Unsupported domain: {domain}",
+            }
+        try:
+            doc_info = self._dmt_get_current_document_info()
+            expected_type = 1 if domain == "sch" else 3
+            if not doc_info or doc_info.get("documentType") != expected_type:
+                return {
+                    "placed": False,
+                    "fallback_recommended": True,
+                    "reason": "wrong_document_type",
+                    "current_document_type": doc_info.get("documentType") if doc_info else None,
+                }
+
+            raw_comp = params.get("component")
+            comp_ref: dict[str, Any] | None = (
+                dict(raw_comp) if isinstance(raw_comp, dict) else None
+            )
+            if comp_ref is not None:
+                if not comp_ref.get("libraryUuid"):
+                    comp_ref["libraryUuid"] = self.system_library_uuid
+            else:
+                lcsc_part = str(params.get("lcsc_part") or "").strip()
+                query = str(params.get("query") or "").strip()
+                if not lcsc_part and not query:
+                    return {
+                        "placed": False,
+                        "fallback_recommended": True,
+                        "reason": "component, lcsc_part, or query is required",
+                    }
+                search_res = self._canvas_search_native_library(
+                    {
+                        "kind": "device",
+                        "lcsc_part": lcsc_part or None,
+                        "query": query or None,
+                        "limit": 1,
+                    }
+                )
+                if not search_res.get("ok") or not search_res.get("items"):
+                    return {
+                        "placed": False,
+                        "fallback_recommended": True,
+                        "reason": search_res.get("error")
+                        or "Component not found in native library",
+                    }
+                comp_ref = dict(search_res["items"][0])
+                if not comp_ref.get("libraryUuid"):
+                    comp_ref["libraryUuid"] = self.system_library_uuid
+
+            x = float(params.get("x") or 0.0)
+            y = float(params.get("y") or 0.0)
+            rotation = float(params.get("rotation") or 0.0)
+            designator = params.get("designator")
+            value = params.get("value")
+
+            if domain == "sch":
+                created = self._sch_comp_create(comp_ref, x, y, None, rotation, False, True, True)
+                pid = str(created["primitiveId"])
+                if designator is not None or value is not None:
+                    patch: dict[str, Any] = {}
+                    if designator is not None:
+                        patch["designator"] = designator
+                    if value is not None:
+                        patch["otherProperty"] = {"Value": value}
+                    refreshed = self._crud_modify(self.active_sch_page.components, pid, patch)
+                    if isinstance(refreshed, dict):
+                        created = refreshed
+            else:
+                layer = int(params.get("layer") or 1)
+                created = self._pcb_comp_create(comp_ref, layer, x, y, rotation, False)
+                pid = str(created["primitiveId"])
+                if designator is not None or value is not None:
+                    patch = {}
+                    if designator is not None:
+                        patch["designator"] = designator
+                    if value is not None:
+                        patch["otherProperty"] = {"Value": value}
+                    refreshed = self._crud_modify(self.active_pcb_doc.components, pid, patch)
+                    if isinstance(refreshed, dict):
+                        created = refreshed
+
+            return {
+                "placed": True,
+                "primitiveId": created.get("primitiveId"),
+                "designator": created.get("designator") or designator,
+                "name": created.get("name") or comp_ref.get("name"),
+                "x": created.get("x"),
+                "y": created.get("y"),
+            }
+        except Exception as exc:
+            return {
+                "placed": False,
+                "fallback_recommended": True,
+                "reason": str(exc),
+            }
 
     # ------------------------------------------------------------------
     # SCH APIs (0.01 inch / 10 mil coordinates)
@@ -2132,6 +2493,17 @@ class LiveDesktopStub:
                     {
                         "getByLcscIds": self._lib_get_by_lcsc_ids,
                         "search": self._lib_search,
+                        "batchSearchDevices": self._lib_batch_search_devices,
+                    }
+                ),
+                "lib_Footprint": _ApiNamespace(
+                    {
+                        "search": self._lib_footprint_search,
+                    }
+                ),
+                "lib_Symbol": _ApiNamespace(
+                    {
+                        "search": self._lib_symbol_search,
                     }
                 ),
                 "sch_PrimitiveComponent": _ApiNamespace(

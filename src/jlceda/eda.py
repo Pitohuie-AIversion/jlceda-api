@@ -10,12 +10,20 @@ from jlceda.core.validation import require_non_empty_str
 from jlceda.dmt.controls import DMT_EditorControl, DMT_SelectControl
 from jlceda.dmt.models import DMT_ProjectInfo
 from jlceda.dmt.project import DMT_Project
+from jlceda.lib.lcsc_online import LcscComponentBundle, LcscOnlineClient, LcscSearchHit
+from jlceda.lib.models import LIB_Footprint
 from jlceda.lib.registry import LIB_LibrariesList
 from jlceda.pcb.controls import PCB_SelectControl
+from jlceda.pcb.dfm_deep import (
+    DeepDfmRules,
+    FabCapabilityProfile,
+    PrototypeReviewReport,
+)
 from jlceda.pcb.document import PCB_Document
 from jlceda.pcb.drc import PCB_DRC
 from jlceda.pcb.layers import PCB_Layer
 from jlceda.pcb.manufacture import PCB_ManufactureData
+from jlceda.pcb.step_export import StepExportOptions, StepExportReport
 from jlceda.sch.controls import SCH_SelectControl
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.erc import SCH_DRC
@@ -97,6 +105,9 @@ class EdaAPI:
         self.sys_Bridge.register_method("lib.search", self._bridge_lib_search)
         self.sys_Bridge.register_method("sch.erc", self._bridge_sch_erc)
         self.sys_Bridge.register_method("pcb.drc", self._bridge_pcb_drc)
+        self.sys_Bridge.register_method(
+            "pcb.review_prototype", self._bridge_pcb_review_prototype
+        )
         self.sys_Bridge.register_method("eda.sync_schematic_to_pcb", self.sync_schematic_to_pcb)
 
     def _bridge_catalog(self, domain: str | None = None) -> list[dict[str, Any]]:
@@ -118,6 +129,14 @@ class EdaAPI:
 
     def _bridge_pcb_drc(self) -> dict[str, Any]:
         report = self.pcb_DRC.check(self.pcb_Document, raise_on_error=False)
+        return report.model_dump(mode="json")
+
+    def _bridge_pcb_review_prototype(
+        self, solder_mask_expansion_mm: float = 0.0
+    ) -> dict[str, Any]:
+        report = self.review_prototype_manufacturing(
+            solder_mask_expansion_mm=solder_mask_expansion_mm
+        )
         return report.model_dump(mode="json")
 
     def _flush_bound_schematic(self) -> None:
@@ -291,6 +310,87 @@ class EdaAPI:
             source="eda",
         )
         return eco_result
+
+    def search_lcsc_online(
+        self,
+        query: str,
+        page: int = 1,
+        limit: int = 20,
+        online_client: LcscOnlineClient | None = None,
+    ) -> list[LcscSearchHit]:
+        """Search the online LCSC / EasyEDA Pro catalog."""
+        client = online_client if online_client is not None else LcscOnlineClient()
+        return client.search(query, page=page, limit=limit)
+
+    def fetch_lcsc_part(
+        self,
+        lcsc_part: str,
+        include_pricing: bool = True,
+        online_client: LcscOnlineClient | None = None,
+    ) -> LcscComponentBundle:
+        """Fetch an online LCSC component bundle (symbol, optional footprint, device, and quote)."""
+        client = online_client if online_client is not None else LcscOnlineClient()
+        return client.fetch_component(lcsc_part, include_pricing=include_pricing)
+
+    def fetch_lcsc_footprint(
+        self,
+        lcsc_part: str,
+        online_client: LcscOnlineClient | None = None,
+    ) -> LIB_Footprint:
+        """Fetch only the PCB footprint for an online LCSC part code."""
+        client = online_client if online_client is not None else LcscOnlineClient()
+        return client.fetch_footprint(lcsc_part)
+
+    def import_lcsc_part(
+        self,
+        lcsc_part: str,
+        overwrite: bool = False,
+        include_pricing: bool = True,
+        online_client: LcscOnlineClient | None = None,
+    ) -> LcscComponentBundle:
+        """Fetch an online LCSC part and import its symbol, footprint, and device into lib_LibrariesList."""
+        bundle = self.fetch_lcsc_part(
+            lcsc_part,
+            include_pricing=include_pricing,
+            online_client=online_client,
+        )
+        device = self.lib_LibrariesList.import_lcsc_bundle(bundle, overwrite=overwrite)
+        self.sys_MessageBus.publish(
+            "lib.lcsc.imported",
+            {
+                "lcsc_part": bundle.lcsc_part,
+                "device_uuid": device.uuid,
+                "device_name": device.name,
+                "symbol_uuid": bundle.symbol.uuid,
+                "footprint_uuid": bundle.footprint.uuid if bundle.footprint is not None else None,
+            },
+            source="lib",
+        )
+        return bundle
+
+    def export_board_step(
+        self,
+        options: StepExportOptions | None = None,
+    ) -> tuple[str, StepExportReport]:
+        """Export the active PCB document to ISO-10303-21 STEP AP214 3D geometry."""
+        return self.pcb_ManufactureData.export_step(self.pcb_Document, options=options)
+
+    def review_prototype_manufacturing(
+        self,
+        output_dir: Path | str | None = None,
+        profile: FabCapabilityProfile | None = None,
+        rules: DeepDfmRules | None = None,
+        solder_mask_expansion_mm: float = 0.0,
+    ) -> PrototypeReviewReport:
+        """Run unified board-level DFM and deep Gerber/Excellon review on the active PCB."""
+        return self.pcb_ManufactureData.review_prototype(
+            self.pcb_Document,
+            output_dir=output_dir,
+            profile=profile,
+            rules=rules,
+            lib_registry=self.lib_LibrariesList,
+            solder_mask_expansion_mm=solder_mask_expansion_mm,
+        )
 
 
 eda = EdaAPI()

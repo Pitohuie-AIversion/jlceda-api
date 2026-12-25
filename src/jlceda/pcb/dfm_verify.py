@@ -180,6 +180,118 @@ def _decode_gerber_coord(raw: str, int_digits: int, dec_digits: int, zero_omit: 
     return sign * (int(digits) / (10**dec_digits))
 
 
+def _resolve_gerber_arc(
+    prev_x: float,
+    prev_y: float,
+    cur_x: float,
+    cur_y: float,
+    i_val: float,
+    j_val: float,
+    *,
+    is_cw: bool,
+    single_quadrant: bool,
+) -> tuple[float, float, float, float, float] | None:
+    """Resolve (cx, cy, radius, start_rad, sweep_rad) for an RS-274X G02/G03 arc."""
+    if single_quadrant:
+        ai = abs(i_val)
+        aj = abs(j_val)
+        best: tuple[float, float, float, float, float, float] | None = None
+        for sx in (-1.0, 1.0):
+            for sy in (-1.0, 1.0):
+                cx = prev_x + sx * ai
+                cy = prev_y + sy * aj
+                r1 = math.hypot(prev_x - cx, prev_y - cy)
+                r2 = math.hypot(cur_x - cx, cur_y - cy)
+                if r1 <= 1e-9:
+                    continue
+                a1 = math.atan2(prev_y - cy, prev_x - cx)
+                a2 = math.atan2(cur_y - cy, cur_x - cx)
+                sweep = a2 - a1
+                if is_cw:
+                    while sweep >= 0.0:
+                        sweep -= 2.0 * math.pi
+                    if abs(sweep) > math.pi * 0.5 + 1e-4:
+                        continue
+                else:
+                    while sweep <= 0.0:
+                        sweep += 2.0 * math.pi
+                    if sweep > math.pi * 0.5 + 1e-4:
+                        continue
+                # Ensure arc stays within one quadrant (does not cross cardinal axes strictly inside)
+                err = abs(r1 - r2)
+                if best is None or err < best[0]:
+                    best = (err, cx, cy, 0.5 * (r1 + r2), a1, sweep)
+        if best is not None:
+            return best[1:]
+        return None
+
+    cx = prev_x + i_val
+    cy = prev_y + j_val
+    r1 = math.hypot(prev_x - cx, prev_y - cy)
+    r2 = math.hypot(cur_x - cx, cur_y - cy)
+    if r1 <= 1e-9:
+        return None
+    radius = 0.5 * (r1 + r2)
+    a1 = math.atan2(prev_y - cy, prev_x - cx)
+    if math.hypot(cur_x - prev_x, cur_y - prev_y) <= 1e-9:
+        sweep = -2.0 * math.pi if is_cw else 2.0 * math.pi
+    else:
+        a2 = math.atan2(cur_y - cy, cur_x - cx)
+        sweep = a2 - a1
+        if is_cw:
+            while sweep >= -1e-12:
+                sweep -= 2.0 * math.pi
+        else:
+            while sweep <= 1e-12:
+                sweep += 2.0 * math.pi
+    return (cx, cy, radius, a1, sweep)
+
+
+def _sample_gerber_arc_points(
+    prev_x: float,
+    prev_y: float,
+    cur_x: float,
+    cur_y: float,
+    i_val: float,
+    j_val: float,
+    *,
+    is_cw: bool,
+    single_quadrant: bool,
+    segments: int = 24,
+    include_cardinal_extrema: bool = False,
+) -> list[tuple[float, float]]:
+    """Sample RS-274X G02/G03 arc into polyline points in file units."""
+    resolved = _resolve_gerber_arc(
+        prev_x,
+        prev_y,
+        cur_x,
+        cur_y,
+        i_val,
+        j_val,
+        is_cw=is_cw,
+        single_quadrant=single_quadrant,
+    )
+    if resolved is None:
+        return [(prev_x, prev_y), (cur_x, cur_y)]
+
+    cx, cy, radius, a1, sweep = resolved
+    n_segs = max(8, int(math.ceil(abs(sweep) / (2.0 * math.pi) * segments)))
+    pts: list[tuple[float, float]] = [(prev_x, prev_y)]
+    for k in range(1, n_segs):
+        ang = a1 + sweep * (k / n_segs)
+        pts.append((cx + radius * math.cos(ang), cy + radius * math.sin(ang)))
+    pts.append((cur_x, cur_y))
+
+    if include_cardinal_extrema:
+        a_lo = min(a1, a1 + sweep)
+        a_hi = max(a1, a1 + sweep)
+        for k in range(-4, 5):
+            card = k * (math.pi * 0.5)
+            if a_lo - 1e-9 <= card <= a_hi + 1e-9:
+                pts.append((cx + radius * math.cos(card), cy + radius * math.sin(card)))
+    return pts
+
+
 def _parse_aperture_min_size(shape_type: str, params_str: str | None) -> tuple[float | None, str | None]:
     """Return (min_feature_size_in_file_units, error_message_or_none)."""
     if shape_type in ("C", "R", "O", "P"):
@@ -241,6 +353,8 @@ def parse_gerber(text: str, filename: str = "") -> GerberParseSummary:
     cur_y = 0.0
     has_pos = False
     last_d_op: int | None = None
+    interp_mode = 1  # 1: G01 linear, 2: G02 CW arc, 3: G03 CCW arc
+    single_quadrant = False
     bbox_acc = _BBoxAccumulator()
 
     in_extended = False
@@ -403,7 +517,14 @@ def parse_gerber(text: str, filename: str = "") -> GerberParseSummary:
                     region_count += 1
                 continue
 
-            if cmd in ("G01", "G02", "G03", "G74", "G75"):
+            if cmd in ("G01", "G02", "G03"):
+                interp_mode = int(cmd[1:])
+                continue
+            if cmd == "G74":
+                single_quadrant = True
+                continue
+            if cmd == "G75":
+                single_quadrant = False
                 continue
 
             if cmd == "G70":
@@ -437,9 +558,15 @@ def parse_gerber(text: str, filename: str = "") -> GerberParseSummary:
 
             m_coord = _COORD_CMD_RE.match(cmd)
             if m_coord and any(m_coord.group(i) is not None for i in range(2, 7)):
+                g_raw = m_coord.group(1)
                 x_raw = m_coord.group(2)
                 y_raw = m_coord.group(3)
+                i_raw = m_coord.group(4)
+                j_raw = m_coord.group(5)
                 d_raw = m_coord.group(6)
+
+                if g_raw is not None:
+                    interp_mode = int(g_raw)
 
                 prev_x, prev_y = cur_x, cur_y
                 had_prev = has_pos
@@ -461,18 +588,40 @@ def parse_gerber(text: str, filename: str = "") -> GerberParseSummary:
                 last_d_op = op
 
                 if op == 1:
-                    if in_region:
-                        if polarity == "LPD":
-                            if had_prev:
-                                bbox_acc.add(prev_x, prev_y)
-                            bbox_acc.add(cur_x, cur_y)
-                    else:
+                    if not in_region:
                         if active_aperture is None:
                             syntax_errors.append(
                                 f"Line {lineno}: D01 draw without active aperture"
                             )
                         draw_count += 1
-                        if polarity == "LPD":
+                    if polarity == "LPD":
+                        if had_prev and interp_mode in (2, 3) and (i_raw is not None or j_raw is not None):
+                            i_val = (
+                                _decode_gerber_coord(i_raw, x_int, x_dec, zero_omit)
+                                if i_raw is not None
+                                else 0.0
+                            )
+                            j_val = (
+                                _decode_gerber_coord(j_raw, y_int, y_dec, zero_omit)
+                                if j_raw is not None
+                                else 0.0
+                            )
+                            eff_sq = single_quadrant and (i_val >= 0.0 and j_val >= 0.0)
+                            arc_pts = _sample_gerber_arc_points(
+                                prev_x,
+                                prev_y,
+                                cur_x,
+                                cur_y,
+                                i_val,
+                                j_val,
+                                is_cw=(interp_mode == 2),
+                                single_quadrant=eff_sq,
+                                segments=32,
+                                include_cardinal_extrema=True,
+                            )
+                            for ax, ay in arc_pts:
+                                bbox_acc.add(ax, ay)
+                        else:
                             if had_prev:
                                 bbox_acc.add(prev_x, prev_y)
                             bbox_acc.add(cur_x, cur_y)

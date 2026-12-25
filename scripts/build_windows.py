@@ -70,7 +70,7 @@ def package(output: Path) -> None:
     config = json.loads(subprocess.check_output([exe, "mcp", "--print-config"]))
     entry = config["mcpServers"]["jlceda"]
     assert Path(entry["command"]) == exe and entry["args"] == ["mcp"]
-    assert len(json.loads(subprocess.check_output([exe, "mcp", "--list-tools"]))) == 17
+    assert len(json.loads(subprocess.check_output([exe, "mcp", "--list-tools"]))) == 19
     archive = DIST / f"jlceda-{manifest['version']}-windows-x64.zip"
     with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for file in sorted(output.rglob("*")):

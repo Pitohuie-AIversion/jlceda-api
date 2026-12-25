@@ -6,9 +6,9 @@
 
 1. **Windows x64 便携版**用户完整解压 `jlceda-0.1.5-windows-x64.zip`，双击 `MCP-Config.cmd`，无需安装 Python。**Python 版**用户按下方步骤安装后运行 `jlceda mcp --print-config`。
 2. 将生成的 `jlceda` 配置合并到 AI 客户端的本地 stdio 服务列表，刷新或重启。已有的其他服务请保留。
-3. 对 AI 说「用 jlceda_verify_manifest 检查接口，再查 LED_0603 和 R_0603 的引脚」。看到 `190/190` 和器件引脚后，按[示例生成并检查 LED 板](docs/MCP_AI_GUIDE.md#3-生成第一块板)。
+3. 对 AI 说「用 jlceda_verify_manifest 检查接口，再查 LED_0603 和 R_0603 的引脚」。看到 `213/213` 和器件引脚后，按[示例生成并检查 LED 板](docs/MCP_AI_GUIDE.md#3-生成第一块板)。
 
-[AI / MCP 指南](docs/MCP_AI_GUIDE.md)与 [AI Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md)包含 Antigravity、Codex、Cursor、Claude Desktop、Cherry Studio、VS Code（stdio）以及 Dify、Coze、n8n、OpenAI/Claude SDK、LangGraph（`jlceda mcp --http` Streamable HTTP + Bearer 鉴权）的完整接入配方与通用 System Prompt。MCP 提供 **17 个工作流工具和 2 个只读资源**（支持通过 `jlceda_define_part` 与 **25 个 IPC-7351 封装模板**定义自定义器件，或使用内置 **20 个标准器件**），SDK 的 **190 项接口**可通过工具查询。MCP 默认保留已有输出文件。
+[AI / MCP 指南](docs/MCP_AI_GUIDE.md)与 [AI Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md)包含 Antigravity、Codex、Cursor、Claude Desktop、Cherry Studio、VS Code（stdio）以及 Dify、Coze、n8n、OpenAI/Claude SDK、LangGraph（`jlceda mcp --http` Streamable HTTP + Bearer 鉴权）的完整接入配方与通用 System Prompt。MCP 提供 **19 个工作流工具和 2 个只读资源**（支持通过 `jlceda_fetch_lcsc_part` 在线拉取立创商城器件或通过 `jlceda_define_part` 与 **25 个 IPC-7351 封装模板**定义自定义器件，或使用内置 **20 个标准器件**），SDK 的 **213 项接口**可通过工具查询。MCP 默认保留已有输出文件。
 
 ## 使用入口
 
@@ -80,9 +80,9 @@ Write-Output $demo
 | 自动布局布线 | `jlceda autoroute` 使用多层网格 A*。适合中小规模板，检查未布通的网络和剩余飞线，再运行 DRC |
 | 等长与差分 | MCP `jlceda_length_tuning` 或 [Python 接口](docs/USAGE.md#自动布线拼板与成本估算)可测长、检查偏差和差分间距、用蛇形走线补长 |
 | 拼板 | `jlceda panelize` 支持 V 割、邮票孔、工艺边、定位孔及 Mark 点 |
-| 三维预览 | `jlceda export-step` 导出 STEP AP214。器件采用简化外形和估计高度，装配前需按实际器件复核 |
-| 物料估价 | `jlceda quote-bom` 使用内置 22 个料号的离线价格，Python 可自行提供 `fetcher`。以采购时的报价和库存为准 |
-| 制造资料 | `jlceda export-mfg` 输出 Gerber、Excellon、BOM、CPL 和网表报告，`jlceda verify-mfg` 做 DFM 检查，投产前请复核板厂规则与生产预览 |
+| 三维预览 | `jlceda export-step` 导出 STEP AP214，支持 `--detail standard`（兼容单实体轮廓）与 `--detail detailed`（多实体精细封装外形、弯脚/插针穿板伸出、开槽/钻孔与 AP214 表面着色） |
+| 在线器件与物料估价 | `jlceda search-lcsc` / `fetch-part` / `fetch-footprint` / `import-part` 从立创商城 / EasyEDA 在线搜索并导入符号、封装与器件；`jlceda quote-bom` 默认启用在线 LCSC 实时阶梯价与库存查询（支持 `--offline` 与 `--strict-online`，离线内置 22 个料号，Python 可自行提供 `fetcher`）。以采购时的报价和库存为准 |
+| 制造资料与打样复核 | `jlceda export-mfg` 输出 Gerber、Excellon、BOM、CPL 和网表报告，`jlceda verify-mfg`（含 `--deep` 模式）与 `jlceda review-mfg` 提供打样级复杂板 DFM 与 Gerber/Excellon 深度几何检查（`DFM101`–`DFM114` / `DFM201`–`DFM210`），支持工艺能力分级与 Markdown/JSON 复核报告导出 |
 
 **文件兼容性**。可读写 SDK `.epro`、原生 V2 `.epro` 和原生 V3 `.epro2`。`.eprj2` 数据库与 `.eprj3` 目录可作为输入。仅含不透明 `history_data` 快照的 `.eprj2` 需要先在桌面客户端导出。原生格式转换可能保留不完整，请参考[工程格式与转换](docs/USAGE.md#工程格式与转换)，使用副本复查。
 

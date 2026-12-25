@@ -32,7 +32,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_verify_manifest",
-            "description": "Verify all 190 cataloged jlceda interfaces and scan for AST stubs.",
+            "description": "Verify all 213 cataloged jlceda interfaces and scan for AST stubs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -42,7 +42,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_search_parts",
-            "description": "Search both built-in jlceda standard library components and custom parts defined via jlceda_define_part.",
+            "description": "Search built-in jlceda standard library components, custom parts defined via jlceda_define_part, and optionally the online LCSC / EasyEDA Pro catalog.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -50,7 +50,108 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "classification": {"type": "string"},
                     "lcsc_part": {"type": "string"},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 200, "default": 50},
+                    "include_online": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Also query the online LCSC / EasyEDA Pro catalog and return hits under online_parts.",
+                    },
+                    "online_limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 10,
+                        "description": "Maximum online LCSC results to return when include_online=true.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 10.0,
+                        "description": "HTTP timeout in seconds when include_online=true.",
+                    },
                 },
+            },
+            "annotations": {
+                "readOnlyHint": True,
+                "destructiveHint": False,
+                "openWorldHint": True,
+            },
+        },
+        {
+            "name": "jlceda_fetch_lcsc_part",
+            "description": "Fetch an online LCSC component (symbol, footprint, device, and optional USD pricing/stock), optionally importing it into the custom library or a project archive.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lcsc_part": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "description": "LCSC part code (e.g. C25804, C6186).",
+                    },
+                    "include_pricing": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include live USD pricing and stock lookup.",
+                    },
+                    "import_to_custom_library": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Register and persist the fetched device into the MCP custom parts library for jlceda_create_project.",
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional source project path (.epro, .epro2, .eprj2, .eprj3) to import the fetched component into.",
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional .epro or .epro2 output path when importing into project_path (omit to update project_path in-place with overwrite=true).",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 10.0,
+                        "description": "HTTP timeout in seconds for online LCSC requests.",
+                    },
+                },
+                "required": ["lcsc_part"],
+            },
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "openWorldHint": True,
+            },
+        },
+        {
+            "name": "jlceda_fetch_lcsc_footprint",
+            "description": "Fetch an online LCSC component's PCB footprint (pads, courtyard, silkscreen, 3D model ref), optionally importing it into a project archive.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "lcsc_part": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "description": "LCSC part code (e.g. C25804, C7950).",
+                    },
+                    "project_path": {
+                        "type": "string",
+                        "description": "Optional source project path (.epro, .epro2, .eprj2, .eprj3) to import the fetched footprint into.",
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Optional .epro or .epro2 output path when importing into project_path (omit to update project_path in-place with overwrite=true).",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 10.0,
+                        "description": "HTTP timeout in seconds for online LCSC requests.",
+                    },
+                },
+                "required": ["lcsc_part"],
+            },
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": False,
+                "openWorldHint": True,
             },
         },
         {
@@ -395,7 +496,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_export_and_verify_mfg",
-            "description": "Export Gerber, Excellon, BOM, CPL and netlist from project_path, then run DFM. Set verify_only to check an existing output_dir without exporting.",
+            "description": "Export Gerber, Excellon, BOM, CPL and netlist from project_path, then run DFM (and optional deep prototype review when deep=true). Set verify_only to check an existing output_dir without exporting.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -405,6 +506,53 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "min_aperture_mm": {"type": "number", "exclusiveMinimum": 0, "default": 0.08},
                     "min_drill_mm": {"type": "number", "exclusiveMinimum": 0, "default": 0.15},
                     "verify_only": {"type": "boolean", "default": False},
+                    "deep": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Run production-grade deep Gerber/Excellon & complex board DFM prototype review.",
+                    },
+                    "fab_tier": {
+                        "type": "string",
+                        "enum": ["standard", "precision"],
+                        "default": "standard",
+                        "description": "Fabrication capability profile used when deep=true.",
+                    },
+                    "board_thickness_mm": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 1.6,
+                        "description": "Board thickness in mm for drill aspect-ratio checks when deep=true.",
+                    },
+                    "min_trace_width_mm": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Optional trace width override in mm when deep=true.",
+                    },
+                    "min_trace_space_mm": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "description": "Optional copper spacing override in mm when deep=true.",
+                    },
+                    "min_annular_ring_mm": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Optional annular ring override in mm when deep=true.",
+                    },
+                    "min_solder_mask_bridge_mm": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Optional solder mask bridge override in mm when deep=true.",
+                    },
+                    "solder_mask_expansion_mm": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": 0.0,
+                        "description": "Solder mask opening expansion per side in mm when exporting Gerbers.",
+                    },
+                    "report_path": {
+                        "type": "string",
+                        "description": "Optional .md, .markdown, or .json prototype review output path (requires deep=true).",
+                    },
                 },
                 "required": ["output_dir"],
             },
@@ -420,21 +568,64 @@ def tool_definitions() -> list[dict[str, Any]]:
                     "board": {"type": "string"},
                     "board_thickness_mm": {"type": "number", "exclusiveMinimum": 0, "default": 1.6},
                     "include_components": {"type": "boolean", "default": True},
+                    "detail_level": {
+                        "type": "string",
+                        "enum": ["standard", "detailed"],
+                        "default": "standard",
+                        "description": "STEP detail level: 'standard' (single solid per component) or 'detailed' (multi-part bodies, leads, holes, AP214 colors).",
+                    },
+                    "include_holes": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Cut board cutouts and drill holes into substrate in detailed mode.",
+                    },
+                    "include_colors": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Emit AP214 surface colors in detailed mode.",
+                    },
+                    "default_component_height_mm": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 1.2,
+                        "description": "Fallback component height in mm when package height is unspecified.",
+                    },
                 },
                 "required": ["project_path", "output_path"],
             },
         },
         {
             "name": "jlceda_quote_bom",
-            "description": "Quote a project BOM with tiered offline LCSC pricing and stock warnings.",
+            "description": "Quote a project BOM with live LCSC online pricing and stock (falling back to the offline catalog unless strict_online=true).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "project_path": {"type": "string"},
                     "boards_qty": {"type": "integer", "minimum": 1, "default": 10},
                     "output_csv": {"type": "string"},
+                    "online": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Fetch live pricing and stock from LCSC online (falls back to offline catalog unless strict_online=true).",
+                    },
+                    "strict_online": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Fail with an error instead of falling back to the offline catalog when online pricing cannot be reached.",
+                    },
+                    "timeout": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 10.0,
+                        "description": "HTTP timeout in seconds for online LCSC requests.",
+                    },
                 },
                 "required": ["project_path"],
+            },
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "openWorldHint": True,
             },
         },
         {
@@ -490,7 +681,15 @@ def tool_definitions() -> list[dict[str, Any]]:
         schema = tool["inputSchema"]
         schema["additionalProperties"] = False
         properties = schema["properties"]
-        for field in ("project_path", "src_path", "dst_path", "output_path", "output_csv", "output_dir"):
+        for field in (
+            "project_path",
+            "src_path",
+            "dst_path",
+            "output_path",
+            "output_csv",
+            "output_dir",
+            "report_path",
+        ):
             if field in properties:
                 properties[field]["pattern"] = r"\S"
                 properties[field].setdefault("description", "Local path, preferably absolute.")

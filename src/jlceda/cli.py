@@ -16,11 +16,13 @@ from rich.table import Table
 
 from jlceda._project_io import extract_project_bom_rows, load_project_bundle, project_summary
 from jlceda.catalog import get_interface_catalog, verify_manifest
-from jlceda.core.errors import JlcEdaError
+from jlceda.core.errors import ConflictError, JlcEdaError, ValidationError
+from jlceda.core.validation import require_non_negative
 from jlceda.dmt.models import DMT_Board, DMT_ProjectInfo
-from jlceda.dmt.native import convert_project, detect_archive_format
+from jlceda.dmt.native import ArchiveFormat, convert_project, detect_archive_format, write_native_project
 from jlceda.dmt.project import DMT_Project
 from jlceda.eda import EdaAPI
+from jlceda.lib.lcsc_online import LcscOnlineClient
 from jlceda.lib.lcsc_pricing import LcscPricingClient
 from jlceda.lib.registry import LIB_LibrariesList
 from jlceda.live.client import LiveEdaClient
@@ -29,6 +31,13 @@ from jlceda.pcb.autoroute import (
     AutoRouteConfig,
     auto_place_components,
     auto_route_board,
+)
+from jlceda.pcb.dfm_deep import (
+    DeepDfmRules,
+    FabCapabilityProfile,
+    PCB_DfmReviewer,
+    PrototypeReviewReport,
+    format_prototype_review_markdown,
 )
 from jlceda.pcb.dfm_verify import DfmRules, DfmVerifyReport, verify_manufacturing_dir
 from jlceda.pcb.document import PCB_Document
@@ -472,6 +481,51 @@ def cmd_export_mfg(
         console.print(f"  - {key}: {path_str}")
 
 
+def _build_fab_profile(fab_tier: str, thickness: float) -> FabCapabilityProfile:
+    clean_tier = fab_tier.strip().lower()
+    if clean_tier == "standard":
+        return FabCapabilityProfile.standard(board_thickness_mm=thickness)
+    if clean_tier == "precision":
+        return FabCapabilityProfile.precision(board_thickness_mm=thickness)
+    raise ValidationError(
+        f"fab_tier must be 'standard' or 'precision', got {fab_tier!r}",
+        details={"fab_tier": fab_tier},
+    )
+
+
+def _write_text_file(out: Path, content: str) -> str:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(content, encoding="utf-8")
+    return str(out.resolve())
+
+
+def _render_prototype_review_console(
+    report: PrototypeReviewReport,
+    *,
+    board_label: str | None = None,
+    md_written: str | None = None,
+    json_written: str | None = None,
+) -> None:
+    console = _console()
+    status = "[green]PASSED[/green]" if report.passed else "[red]FAILED[/red]"
+    label = f" [{board_label}]" if board_label else ""
+    s = report.summary
+    console.print(
+        f"Prototype Review{label} {status}: "
+        f"tier={s.recommended_fab_tier.value} | "
+        f"{len(report.gerber_layers)} Gerber(s), {len(report.drill_layers)} drill file(s), "
+        f"{s.bom_rows} BOM row(s), {s.cpl_rows} CPL row(s) | "
+        f"{s.error_count} error(s), {s.warning_count} warning(s), {s.info_count} info"
+    )
+    for iss in report.issues:
+        file_tag = f" ({iss.file})" if iss.file else ""
+        console.print(f"  [{iss.severity}] {iss.code}{file_tag}: {iss.message}")
+    if md_written:
+        console.print(f"  Markdown report: {md_written}")
+    if json_written:
+        console.print(f"  JSON report:     {json_written}")
+
+
 @app.command("verify-mfg")
 def cmd_verify_mfg(
     target: Path = typer.Argument(
@@ -489,10 +543,45 @@ def cmd_verify_mfg(
         "--min-aperture",
         help="Minimum allowed Gerber aperture size in mm (DFM004).",
     ),
-    min_drill: float = typer.Option(
-        0.15,
+    min_drill: float | None = typer.Option(
+        None,
         "--min-drill",
-        help="Minimum allowed Excellon drill diameter in mm (DFM005).",
+        help="Minimum allowed Excellon drill diameter in mm (default: 0.15, or fab-tier limit with --deep).",
+    ),
+    deep: bool = typer.Option(
+        False,
+        "--deep",
+        help="Enable production-grade deep Gerber/Excellon & complex board DFM review.",
+    ),
+    fab_tier: str = typer.Option(
+        "standard",
+        "--fab-tier",
+        help="Fabrication capability profile for --deep ('standard' or 'precision').",
+    ),
+    thickness: float = typer.Option(
+        1.6,
+        "--thickness",
+        help="Board thickness in mm used for drill aspect-ratio checks in --deep mode.",
+    ),
+    solder_mask_expansion: float = typer.Option(
+        0.0,
+        "--solder-mask-expansion",
+        help="Solder mask expansion per side in mm when exporting from a project archive.",
+    ),
+    report_md: Path | None = typer.Option(
+        None,
+        "--report-md",
+        help="Optional Markdown report path (requires --deep).",
+    ),
+    report_json: Path | None = typer.Option(
+        None,
+        "--report-json",
+        help="Optional JSON report path (requires --deep).",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Allow overwriting existing --report-md or --report-json output files.",
     ),
     as_json: bool = typer.Option(
         False,
@@ -505,8 +594,30 @@ def cmd_verify_mfg(
         _console(stderr=True).print(f"[red]Error: Target path does not exist: {target}[/red]")
         raise typer.Exit(code=1)
 
+    if not deep and (report_md is not None or report_json is not None):
+        _console(stderr=True).print(
+            "[red]Error: --report-md and --report-json require --deep.[/red]"
+        )
+        raise typer.Exit(code=1)
+
     try:
-        rules = DfmRules(min_aperture_mm=min_aperture, min_drill_mm=min_drill)
+        expansion = require_non_negative(solder_mask_expansion, "solder_mask_expansion")
+        if deep:
+            if report_md is not None:
+                _prepare_json_output_path(report_md, overwrite=overwrite)
+            if report_json is not None:
+                _prepare_json_output_path(report_json, overwrite=overwrite)
+            profile = _build_fab_profile(fab_tier, thickness)
+            deep_rules = DeepDfmRules(
+                min_aperture_mm=min_aperture,
+                min_drill_mm=min_drill,
+            )
+            reviewer = PCB_DfmReviewer(profile=profile, rules=deep_rules)
+        else:
+            rules = DfmRules(
+                min_aperture_mm=min_aperture,
+                min_drill_mm=0.15 if min_drill is None else min_drill,
+            )
     except JlcEdaError as exc:
         _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
         raise typer.Exit(code=1) from exc
@@ -518,12 +629,52 @@ def cmd_verify_mfg(
 
     selected_board_name: str | None = None
     try:
+        if deep:
+            if is_project:
+                project, project_info, lib_reg, _, pcb_docs = _load_project_bundle(target)
+                selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+                selected_board_name = selected_meta.name
+                deep_report = reviewer.review_prototype(
+                    pcb_doc,
+                    lib_registry=lib_reg,
+                    solder_mask_expansion_mm=expansion,
+                )
+                deep_report = deep_report.model_copy(update={"target": str(target.resolve())})
+            else:
+                deep_report = reviewer.review_manufacturing_dir(target)
+
+            md_written: str | None = None
+            json_written: str | None = None
+            if report_md is not None:
+                md_written = _write_text_file(
+                    report_md, format_prototype_review_markdown(deep_report)
+                )
+            if report_json is not None:
+                json_written = _write_json_file(
+                    report_json, deep_report.model_dump(mode="json")
+                )
+
+            if as_json:
+                _emit_json(deep_report.model_dump(mode="json"))
+            else:
+                _render_prototype_review_console(
+                    deep_report,
+                    board_label=selected_board_name,
+                    md_written=md_written,
+                    json_written=json_written,
+                )
+            if not deep_report.passed:
+                raise typer.Exit(code=1)
+            return
+
         if is_project:
             project, project_info, _, _, pcb_docs = _load_project_bundle(target)
             selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
             selected_board_name = selected_meta.name
             with tempfile.TemporaryDirectory(prefix="jlceda_verify_mfg_") as tmp_dir:
-                PCB_ManufactureData().export_all(pcb_doc, tmp_dir)
+                PCB_ManufactureData().export_all(
+                    pcb_doc, tmp_dir, solder_mask_expansion_mm=expansion
+                )
                 report: DfmVerifyReport = verify_manufacturing_dir(tmp_dir, rules=rules)
             report = report.model_copy(update={"target": str(target.resolve())})
         else:
@@ -552,6 +703,154 @@ def cmd_verify_mfg(
         for iss in report.issues:
             file_tag = f" ({iss.file})" if iss.file else ""
             console.print(f"  [{iss.severity}] {iss.code}{file_tag}: {iss.message}")
+
+    if not report.passed:
+        raise typer.Exit(code=1)
+
+
+@app.command("review-mfg")
+def cmd_review_mfg(
+    target: Path = typer.Argument(
+        ...,
+        help="Manufacturing output directory OR project archive (.epro, .epro2, .eprj2, .eprj3).",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name when target is a project archive (defaults to single board).",
+    ),
+    fab_tier: str = typer.Option(
+        "standard",
+        "--fab-tier",
+        help="Fabrication capability profile ('standard' or 'precision').",
+    ),
+    thickness: float = typer.Option(
+        1.6,
+        "--thickness",
+        help="Board thickness in mm used for drill aspect-ratio checks.",
+    ),
+    solder_mask_expansion: float = typer.Option(
+        0.0,
+        "--solder-mask-expansion",
+        help="Solder mask expansion per side in mm when exporting from a project archive.",
+    ),
+    min_trace_width: float | None = typer.Option(
+        None,
+        "--min-trace-width",
+        help="Override minimum copper trace width in mm.",
+    ),
+    min_trace_space: float | None = typer.Option(
+        None,
+        "--min-trace-space",
+        help="Override minimum copper-to-copper spacing in mm.",
+    ),
+    min_drill: float | None = typer.Option(
+        None,
+        "--min-drill",
+        help="Override minimum Excellon drill diameter in mm.",
+    ),
+    min_annular_ring: float | None = typer.Option(
+        None,
+        "--min-annular-ring",
+        help="Override minimum plated drill annular ring in mm.",
+    ),
+    min_mask_bridge: float | None = typer.Option(
+        None,
+        "--min-mask-bridge",
+        help="Override minimum solder mask dam/bridge width in mm.",
+    ),
+    report_md: Path | None = typer.Option(
+        None,
+        "--report-md",
+        help="Optional Markdown prototype review report path.",
+    ),
+    report_json: Path | None = typer.Option(
+        None,
+        "--report-json",
+        help="Optional JSON prototype review report path.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Allow overwriting existing --report-md or --report-json output files.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Output prototype review report as JSON.",
+    ),
+) -> None:
+    """Run production-grade prototype manufacturing review (deep Gerber/Excellon + complex board DFM)."""
+    if not target.exists():
+        _console(stderr=True).print(f"[red]Error: Target path does not exist: {target}[/red]")
+        raise typer.Exit(code=1)
+
+    try:
+        expansion = require_non_negative(solder_mask_expansion, "solder_mask_expansion")
+        if report_md is not None:
+            _prepare_json_output_path(report_md, overwrite=overwrite)
+        if report_json is not None:
+            _prepare_json_output_path(report_json, overwrite=overwrite)
+        profile = _build_fab_profile(fab_tier, thickness)
+        rules = DeepDfmRules(
+            min_trace_width_mm=min_trace_width,
+            min_trace_space_mm=min_trace_space,
+            min_drill_mm=min_drill,
+            min_annular_ring_mm=min_annular_ring,
+            min_solder_mask_bridge_mm=min_mask_bridge,
+        )
+        reviewer = PCB_DfmReviewer(profile=profile, rules=rules)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    is_project = target.is_file() or (
+        target.is_dir()
+        and (target.suffix.lower() == ".eprj3" or (target / "project.json").is_file())
+    )
+
+    selected_board_name: str | None = None
+    try:
+        if is_project:
+            project, project_info, lib_reg, _, pcb_docs = _load_project_bundle(target)
+            selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+            selected_board_name = selected_meta.name
+            report = reviewer.review_prototype(
+                pcb_doc,
+                lib_registry=lib_reg,
+                solder_mask_expansion_mm=expansion,
+            )
+            report = report.model_copy(update={"target": str(target.resolve())})
+        else:
+            report = reviewer.review_manufacturing_dir(target)
+
+        md_written: str | None = None
+        json_written: str | None = None
+        if report_md is not None:
+            md_written = _write_text_file(
+                report_md, format_prototype_review_markdown(report)
+            )
+        if report_json is not None:
+            json_written = _write_json_file(
+                report_json, report.model_dump(mode="json")
+            )
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        _emit_json(report.model_dump(mode="json"))
+    else:
+        _render_prototype_review_console(
+            report,
+            board_label=selected_board_name,
+            md_written=md_written,
+            json_written=json_written,
+        )
 
     if not report.passed:
         raise typer.Exit(code=1)
@@ -734,14 +1033,42 @@ def cmd_export_step(
         "--thickness",
         help="PCB substrate thickness in mm.",
     ),
+    detail: str = typer.Option(
+        "standard",
+        "--detail",
+        help="STEP geometry detail level: 'standard' or 'detailed'.",
+    ),
+    include_holes: bool = typer.Option(
+        True,
+        "--include-holes/--no-include-holes",
+        help="Cut cutouts and drill holes into substrate when --detail=detailed.",
+    ),
+    include_colors: bool = typer.Option(
+        True,
+        "--include-colors/--no-include-colors",
+        help="Emit AP214 surface colors when --detail=detailed.",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Output STEP export report as JSON."),
 ) -> None:
     """Export a PCB board and placed components to ISO-10303-21 STEP AP214 3D geometry."""
+    clean_detail = detail.strip().lower()
+    if clean_detail not in ("standard", "detailed"):
+        _console(stderr=True).print(
+            f"[red]Error: --detail must be 'standard' or 'detailed', got {detail!r}[/red]"
+        )
+        raise typer.Exit(code=1)
+
     project, project_info, _, _, pcb_docs = _load_project_bundle(epro_path)
     selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
 
     try:
-        opts = StepExportOptions(board_thickness_mm=thickness, output_path=out)
+        opts = StepExportOptions(
+            board_thickness_mm=thickness,
+            output_path=out,
+            detail_level=clean_detail,  # type: ignore[arg-type]
+            include_holes=include_holes,
+            include_colors=include_colors,
+        )
         _, report = export_board_step(pcb_doc, options=opts)
     except JlcEdaError as exc:
         _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
@@ -758,11 +1085,26 @@ def cmd_export_step(
 
     console = _console()
     console.print(
-        f"[green]Exported STEP AP214 for {report.board_name}[/green] "
-        f"({report.solid_count} solids, {report.component_solids} components, "
+        f"[green]Exported STEP AP214 ({report.detail_level}) for {report.board_name}[/green] "
+        f"({report.solid_count} solids, {report.component_count} components, "
         f"{report.entity_count} entities, thickness={report.board_thickness_mm:.2f} mm) "
         f"-> {report.output_path}"
     )
+
+
+def _prepare_json_output_path(out: Path, *, overwrite: bool) -> Path:
+    if out.is_symlink() or (out.exists() and not overwrite):
+        raise ConflictError(
+            f"Output file already exists: {out}. Pass --overwrite to replace.",
+            details={"output_path": str(out)},
+        )
+    return out
+
+
+def _write_json_file(out: Path, payload: Any) -> str:
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return str(out.resolve())
 
 
 @app.command("quote-bom")
@@ -780,14 +1122,33 @@ def cmd_quote_bom(
         "-o",
         help="Optional output path for quoted BOM CSV.",
     ),
+    online: bool = typer.Option(
+        True,
+        "--online/--offline",
+        help="Fetch live USD pricing and stock from LCSC online (use --offline for bundled catalog only).",
+    ),
+    strict_online: bool = typer.Option(
+        False,
+        "--strict-online",
+        help="Fail instead of falling back to the offline catalog when online pricing cannot be reached.",
+    ),
+    timeout: float = typer.Option(
+        10.0,
+        "--timeout",
+        help="HTTP timeout in seconds for online LCSC requests.",
+    ),
     as_json: bool = typer.Option(False, "--json", help="Output BOM quote report as JSON."),
 ) -> None:
-    """Quote project BOM cost and stock availability using the LCSC pricing catalog."""
-    _, project_info, lib_registry, sch_docs, pcb_docs = _load_project_bundle(epro_path)
+    """Quote project BOM cost and stock availability using live LCSC online pricing with offline fallback."""
+    project, project_info, lib_registry, sch_docs, pcb_docs = _load_project_bundle(epro_path)
 
     try:
         bom_rows = extract_project_bom_rows(sch_docs, pcb_docs, lib_registry)
-        client = LcscPricingClient()
+        client = LcscPricingClient(
+            online=online,
+            fallback_to_offline=not strict_online,
+            timeout=timeout,
+        )
         report = client.quote_bom(bom_rows, boards_qty=qty)
         saved_csv: str | None = None
         if out is not None:
@@ -799,6 +1160,9 @@ def cmd_quote_bom(
     except OSError as exc:
         _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
         raise typer.Exit(code=1) from exc
+    finally:
+        if project.is_open():
+            project.close_project()
 
     payload = report.model_dump(mode="json")
     payload["project_name"] = project_info.name
@@ -810,8 +1174,11 @@ def cmd_quote_bom(
         return
 
     console = _console()
+    mode_tag = "online" if report.online_enabled else "offline"
+    if report.fallback_used:
+        mode_tag = "online (with offline fallback)"
     console.print(
-        f"[bold]BOM Quote [{project_info.name}][/bold] ({report.boards_qty} boards): "
+        f"[bold]BOM Quote [{project_info.name}][/bold] ({report.boards_qty} boards, {mode_tag}): "
         f"Total=${report.total_cost_usd:.4f} USD | Unit=${report.unit_board_cost_usd:.4f}/board | "
         f"Priced={report.priced_lines} | Unpriced={report.unpriced_lines}"
     )
@@ -834,8 +1201,345 @@ def cmd_quote_bom(
             line.status,
         )
     console.print(table)
+    for warn in report.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {warn}")
+    for warn in report.stock_warnings:
+        console.print(f"  [yellow]Stock:[/yellow] {warn}")
     if saved_csv is not None:
         console.print(f"Saved quote CSV -> {saved_csv}")
+
+
+@app.command("search-lcsc")
+def cmd_search_lcsc(
+    query: str = typer.Argument(..., help="Search keyword or part number for LCSC / EasyEDA Pro catalog."),
+    page: int = typer.Option(1, "--page", help="1-indexed search result page."),
+    limit: int = typer.Option(20, "--limit", help="Maximum results per page (1..100)."),
+    timeout: float = typer.Option(10.0, "--timeout", help="HTTP timeout in seconds."),
+    as_json: bool = typer.Option(False, "--json", help="Output search hits as JSON."),
+) -> None:
+    """Search the online LCSC / EasyEDA Pro component catalog."""
+    try:
+        client = LcscOnlineClient(timeout=timeout)
+        hits = client.search(query, page=page, limit=limit)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if as_json:
+        _emit_json(
+            {
+                "query": query,
+                "page": page,
+                "limit": limit,
+                "count": len(hits),
+                "results": [hit.model_dump(mode="json") for hit in hits],
+            }
+        )
+        return
+
+    console = _console()
+    table = Table(title=f"LCSC Online Search ({len(hits)} hits for {query!r})")
+    table.add_column("LCSC Part", style="cyan", no_wrap=True)
+    table.add_column("MPN")
+    table.add_column("Package")
+    table.add_column("Manufacturer")
+    table.add_column("Stock", justify="right")
+    table.add_column("Class")
+    for hit in hits:
+        table.add_row(
+            hit.lcsc_part,
+            hit.mpn or "-",
+            hit.package or "-",
+            hit.manufacturer or "-",
+            str(hit.stock),
+            hit.jlcpcb_part_class or "-",
+        )
+    console.print(table)
+
+
+@app.command("fetch-part")
+def cmd_fetch_part(
+    lcsc_part: str = typer.Argument(..., help="LCSC part code (e.g. C25804, C6186)."),
+    pricing: bool = typer.Option(
+        True,
+        "--pricing/--no-pricing",
+        help="Include live USD pricing and stock lookup.",
+    ),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        "-o",
+        help="Optional output JSON file path for exported library and component metadata.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Allow overwriting an existing --out file.",
+    ),
+    timeout: float = typer.Option(10.0, "--timeout", help="HTTP timeout in seconds."),
+    as_json: bool = typer.Option(False, "--json", help="Output fetched component bundle as JSON."),
+) -> None:
+    """Fetch an online LCSC component (symbol, footprint, device, and optional pricing)."""
+    try:
+        if out is not None:
+            _prepare_json_output_path(out, overwrite=overwrite)
+        client = LcscOnlineClient(timeout=timeout)
+        bundle = client.fetch_component(lcsc_part, include_pricing=pricing)
+        saved_out: str | None = None
+        if out is not None:
+            reg = LIB_LibrariesList(include_standard_parts=False)
+            reg.import_lcsc_bundle(bundle, overwrite=True)
+            export_payload = {
+                "lcsc_part": bundle.lcsc_part,
+                "title": bundle.title,
+                "mpn": bundle.mpn,
+                "manufacturer": bundle.manufacturer,
+                "description": bundle.description,
+                "package": bundle.package,
+                "classification": bundle.classification.value,
+                "jlcpcb_part_class": bundle.jlcpcb_part_class,
+                "datasheet_url": bundle.datasheet_url,
+                "product_url": bundle.product_url,
+                "uuid_3d": bundle.uuid_3d,
+                "quote": bundle.quote.model_dump(mode="json") if bundle.quote is not None else None,
+                "warnings": list(bundle.warnings),
+                "source": bundle.source,
+                "library": reg.export_library(),
+            }
+            saved_out = _write_json_file(out, export_payload)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    payload = {
+        "lcsc_part": bundle.lcsc_part,
+        "title": bundle.title,
+        "mpn": bundle.mpn,
+        "manufacturer": bundle.manufacturer,
+        "description": bundle.description,
+        "package": bundle.package,
+        "classification": bundle.classification.value,
+        "jlcpcb_part_class": bundle.jlcpcb_part_class,
+        "datasheet_url": bundle.datasheet_url,
+        "product_url": bundle.product_url,
+        "uuid_3d": bundle.uuid_3d,
+        "device_name": bundle.device.name,
+        "symbol_name": bundle.symbol.name,
+        "footprint_name": bundle.footprint.name if bundle.footprint is not None else None,
+        "is_virtual": bundle.device.is_virtual,
+        "pin_count": len(bundle.symbol.pins),
+        "pad_count": len(bundle.footprint.pads) if bundle.footprint is not None else 0,
+        "pin_map": dict(bundle.device.pin_map),
+        "quote": bundle.quote.model_dump(mode="json") if bundle.quote is not None else None,
+        "warnings": list(bundle.warnings),
+        "source": bundle.source,
+        "output_path": saved_out,
+    }
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[bold]{bundle.lcsc_part}[/bold] ({bundle.mpn or bundle.title}) | "
+        f"Mfg: {bundle.manufacturer or '-'} | Pkg: {bundle.package or '-'} | "
+        f"Class: {bundle.classification.value}"
+    )
+    console.print(
+        f"  Device: {bundle.device.name} | Symbol: {bundle.symbol.name} ({len(bundle.symbol.pins)} pins) | "
+        f"Footprint: {bundle.footprint.name if bundle.footprint else 'None'} "
+        f"({len(bundle.footprint.pads) if bundle.footprint else 0} pads)"
+    )
+    if bundle.quote is not None:
+        first_price = (
+            f"${bundle.quote.price_tiers[0].unit_price_usd:.4f} (qty>={bundle.quote.price_tiers[0].min_qty})"
+            if bundle.quote.price_tiers
+            else "N/A"
+        )
+        console.print(
+            f"  Stock: {bundle.quote.stock} | MOQ: {bundle.quote.moq} | Price: {first_price}"
+        )
+    for warn in bundle.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {warn}")
+    if saved_out is not None:
+        console.print(f"Saved component JSON -> {saved_out}")
+
+
+@app.command("fetch-footprint")
+def cmd_fetch_footprint(
+    lcsc_part: str = typer.Argument(..., help="LCSC part code (e.g. C25804, C7950)."),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        "-o",
+        help="Optional output JSON file path for LIB_Footprint.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Allow overwriting an existing --out file.",
+    ),
+    timeout: float = typer.Option(10.0, "--timeout", help="HTTP timeout in seconds."),
+    as_json: bool = typer.Option(False, "--json", help="Output fetched footprint as JSON."),
+) -> None:
+    """Fetch only the PCB footprint for an online LCSC part code."""
+    try:
+        if out is not None:
+            _prepare_json_output_path(out, overwrite=overwrite)
+        client = LcscOnlineClient(timeout=timeout)
+        footprint = client.fetch_footprint(lcsc_part)
+        saved_out: str | None = None
+        if out is not None:
+            saved_out = _write_json_file(out, footprint.model_dump(mode="json"))
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    payload = footprint.model_dump(mode="json")
+    if saved_out is not None:
+        payload["output_path"] = saved_out
+
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[bold]{footprint.name}[/bold] ({footprint.uuid}) | "
+        f"Pads: {len(footprint.pads)} | Silkscreen: {len(footprint.silkscreen)} | "
+        f"3D Model: {footprint.step_model or '-'}"
+    )
+    if footprint.courtyard is not None:
+        console.print(
+            f"  Courtyard: x=[{footprint.courtyard.min_x}, {footprint.courtyard.max_x}], "
+            f"y=[{footprint.courtyard.min_y}, {footprint.courtyard.max_y}] mm"
+        )
+    if saved_out is not None:
+        console.print(f"Saved footprint JSON -> {saved_out}")
+
+
+@app.command("import-part")
+def cmd_import_part(
+    lcsc_part: str = typer.Argument(..., help="LCSC part code (e.g. C6186, C25804)."),
+    project_path: Path = typer.Argument(
+        ...,
+        help="Source project archive (.epro, .epro2, .eprj2) or .eprj3 directory.",
+    ),
+    out: Path | None = typer.Option(
+        None,
+        "--out",
+        "-o",
+        help="Destination project archive (.epro or .epro2). Omit for in-place update (requires --overwrite).",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite",
+        help="Allow overwriting an existing output file, in-place project update, or existing part in library.",
+    ),
+    pricing: bool = typer.Option(
+        True,
+        "--pricing/--no-pricing",
+        help="Include live USD pricing lookup.",
+    ),
+    timeout: float = typer.Option(10.0, "--timeout", help="HTTP timeout in seconds."),
+    as_json: bool = typer.Option(False, "--json", help="Output import result as JSON."),
+) -> None:
+    """Fetch an online LCSC part and import it into a project archive's library."""
+    project, project_info, lib_reg, _, _ = _load_project_bundle(project_path)
+    try:
+        source_format = detect_archive_format(project_path)
+        dest = out if out is not None else project_path
+        if out is None:
+            if source_format in (ArchiveFormat.NATIVE_EPRJ2, ArchiveFormat.NATIVE_EPRJ3) or (
+                project_path.suffix.lower() in (".eprj2", ".eprj3")
+            ):
+                raise ValidationError(
+                    "Cannot write in-place to read-only .eprj2/.eprj3 project; specify --out <.epro|.epro2>.",
+                    details={"project_path": str(project_path), "format": source_format.value},
+                )
+            if not overwrite:
+                raise ConflictError(
+                    f"In-place project update requires --overwrite: {project_path}",
+                    details={"project_path": str(project_path)},
+                )
+        else:
+            if dest.is_symlink() or (dest.exists() and not overwrite):
+                raise ConflictError(
+                    f"Output file already exists: {dest}. Pass --overwrite to replace.",
+                    details={"output_path": str(dest)},
+                )
+
+        dest_suffix = dest.suffix.lower()
+        if dest_suffix not in (".epro", ".epro2"):
+            raise ValidationError(
+                f"Destination project path must end with .epro or .epro2, got {dest.suffix!r}",
+                details={"output_path": str(dest)},
+            )
+
+        client = LcscOnlineClient(timeout=timeout)
+        bundle = client.fetch_component(lcsc_part, include_pricing=pricing)
+        device = lib_reg.import_lcsc_bundle(bundle, overwrite=overwrite)
+        project_info.libraries = lib_reg.export_library()
+
+        if dest_suffix == ".epro2":
+            rep = write_native_project(
+                project_info,
+                dest,
+                target_format=ArchiveFormat.NATIVE_EPRO2,
+                overwrite=True,
+            )
+            saved_path = Path(rep.output_path)
+            saved_format = rep.target_format.value
+        elif source_format == ArchiveFormat.NATIVE_EPRO_V2:
+            rep = write_native_project(
+                project_info,
+                dest,
+                target_format=ArchiveFormat.NATIVE_EPRO_V2,
+                overwrite=True,
+            )
+            saved_path = Path(rep.output_path)
+            saved_format = rep.target_format.value
+        else:
+            saved_path = project.save_project(dest, overwrite=True)
+            saved_format = ArchiveFormat.JLCEDA_EPRO.value
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    finally:
+        if project.is_open():
+            project.close_project()
+
+    payload = {
+        "ok": True,
+        "lcsc_part": bundle.lcsc_part,
+        "device_name": device.name,
+        "device_uuid": device.uuid,
+        "symbol_name": bundle.symbol.name,
+        "footprint_name": bundle.footprint.name if bundle.footprint is not None else None,
+        "source_format": source_format.value,
+        "format": saved_format,
+        "output_path": str(saved_path),
+        "warnings": list(bundle.warnings),
+    }
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Imported {bundle.lcsc_part}[/green] as {device.name} -> {saved_path} ({saved_format})"
+    )
+    for warn in bundle.warnings:
+        console.print(f"  [yellow]Warning:[/yellow] {warn}")
 
 
 @live_app.command("ping")

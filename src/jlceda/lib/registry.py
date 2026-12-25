@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError as PydanticValidationError
 
@@ -22,6 +22,9 @@ from jlceda.lib.models import (
     PadType,
     PinElectricalType,
 )
+
+if TYPE_CHECKING:
+    from jlceda.lib.lcsc_online import LcscComponentBundle
 
 
 class LIB_LibrariesList:
@@ -937,3 +940,32 @@ class LIB_LibrariesList:
             raise ValidationError(f"Invalid library schema during import: {exc}") from exc
 
         return imported_count
+
+    def import_lcsc_bundle(
+        self,
+        bundle: LcscComponentBundle,
+        overwrite: bool = False,
+    ) -> LIB_Device:
+        """Atomically register symbol, optional footprint, and device from an LcscComponentBundle."""
+        from jlceda.lib.lcsc_online import LcscComponentBundle
+
+        if not isinstance(bundle, LcscComponentBundle):
+            raise ValidationError(
+                f"bundle must be an LcscComponentBundle instance, got {type(bundle).__name__}"
+            )
+        if not isinstance(overwrite, bool):
+            raise ValidationError("overwrite must be a boolean")
+
+        prev_symbols = dict(self._symbols)
+        prev_footprints = dict(self._footprints)
+        prev_devices = dict(self._devices)
+        try:
+            self.register_symbol(bundle.symbol, overwrite=overwrite)
+            if bundle.footprint is not None:
+                self.register_footprint(bundle.footprint, overwrite=overwrite)
+            return self.register_device(bundle.device, overwrite=overwrite)
+        except Exception:
+            self._symbols = prev_symbols
+            self._footprints = prev_footprints
+            self._devices = prev_devices
+            raise

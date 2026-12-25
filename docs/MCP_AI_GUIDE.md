@@ -61,7 +61,7 @@ jlceda mcp --http --host 127.0.0.1 --port 8766
 
 > 调用 jlceda_verify_manifest，告诉我 verified_entries、total_entries 和 stubs。再用 jlceda_search_parts 查 LED_0603，列出引脚号。
 
-正常返回 `190/190` 和空的 `stubs`。服务发布 **17 个工具、2 个只读资源**（含 `jlceda_define_part` 自定义器件工具与 **25 个 IPC-7351 封装模板**）。190 是 SDK 的设计接口数量，工具按工作流程组合这些接口。客户端如果只显示工具，仍然可以完成下面的任务。
+正常返回 `213/213` 和空的 `stubs`。服务发布 **19 个工具、2 个只读资源**（含 `jlceda_fetch_lcsc_part` / `jlceda_fetch_lcsc_footprint` 在线立创商城器件/封装拉取工具、`jlceda_define_part` 自定义器件工具与 **25 个 IPC-7351 封装模板**）。213 是 SDK 的设计接口数量，工具按工作流程组合这些接口。客户端如果只显示工具，仍然可以完成下面的任务。
 
 ## 3. 生成第一块板
 
@@ -119,7 +119,9 @@ jlceda mcp --bridge-url http://127.0.0.1:8766 --print-config
 | --- | --- |
 | `jlceda_catalog` | 用 `domain`、`query`、`limit` 筛选 SDK 接口，返回签名与说明 |
 | `jlceda_verify_manifest` | 检查接口、参数签名和 AST 空桩 |
-| `jlceda_search_parts` | 用 `query`、`classification`、`lcsc_part` 搜索标准库与自定义器件库，返回器件名、引脚、料号与来源（`builtin` / `custom`） |
+| `jlceda_search_parts` | 用 `query`、`classification`、`lcsc_part` 搜索标准库与自定义器件库；设置 `include_online=true`（及 `online_limit`）可同时检索立创商城在线目录并返回 `online_parts` |
+| `jlceda_fetch_lcsc_part` | 按立创料号（如 `C25804`、`C6186`）在线拉取符号、封装、器件与实时报价/库存；可选 `import_to_custom_library=true` 写入自定义库，或导入到 `project_path` 并保存 |
+| `jlceda_fetch_lcsc_footprint` | 按立创料号在线拉取 PCB 封装（焊盘、轮廓、丝印、3D 模型引用），可选导入到 `project_path` 并保存 |
 | `jlceda_define_part` | 定义自定义 IC、模块或接插件：指定引脚电气属性与 **25 个 IPC-7351 `footprint_template`**（如 `SOIC-8`、`QFN-24`、`LQFP-48`，支持 `exposed_pad`）或 `custom_pads` |
 | `jlceda_inspect_project` | 输入 `project_path`，查看格式、导入警告数、页、板和层数 |
 | `jlceda_convert_project` | 指定 `src_path`、`dst_path` 和 `target_format`，格式可选 `jlceda`、`epro`、`epro2`、`auto` |
@@ -130,9 +132,9 @@ jlceda mcp --bridge-url http://127.0.0.1:8766 --print-config
 | `jlceda_autoroute` | 可选 `auto_place`、`grid_mm`、`trace_width_mm`、`clearance_mm`，另存到 `output_path` |
 | `jlceda_length_tuning` | `measure_nets` 测长，`diff_pairs` 和 `match_groups` 检查差分与等长。`tune_net` 与 `target_length_mm` 成对填写，省略 `output_path` 只预览 |
 | `jlceda_panelize` | `rows` × `cols`，`mode` 选 `vcut` 或 `mousebites`，可配置工艺边与间距 |
-| `jlceda_export_and_verify_mfg` | 导出 Gerber、钻孔、BOM、CPL 和网表报告并做 DFM。`verify_only=true` 时仅需指定已有 `output_dir` |
-| `jlceda_export_step` | 输出 STEP AP214，默认板厚 1.6 mm，可排除器件简化模型 |
-| `jlceda_quote_bom` | 按 `boards_qty` 离线估价，选填 `output_csv`。未计价料号另行核实 |
+| `jlceda_export_and_verify_mfg` | 导出 Gerber、钻孔、BOM、CPL 和网表报告并做 DFM。`verify_only=true` 时仅检查已有 `output_dir`；设置 `deep=true`（支持 `fab_tier`、`board_thickness_mm`、`solder_mask_expansion_mm` 与 `.md`/`.json` `report_path`）可运行打样级复杂板深度复核 |
+| `jlceda_export_step` | 输出 STEP AP214（默认板厚 1.6 mm），支持 `detail_level="detailed"`（精细封装本体/引脚、槽孔钻孔 `include_holes`、表面着色 `include_colors`）并返回 `geometry_summary` |
+| `jlceda_quote_bom` | 按 `boards_qty` 默认启用在线 LCSC 实时阶梯报价与库存校验（`online=true`、`strict_online=false` 自动回退离线目录），选填 `output_csv`。未计价料号另行核实 |
 | `jlceda_live_desktop` | 读取连接与当前工程，支持 `selected`、`toast`、`sync_project`、`search_library`、`place_component`、`run_drc`，或用 `export` 写入 `output_path` |
 
 资源 `jlceda://catalog` 返回完整接口清单，`jlceda://status` 返回版本、清单状态、桥接地址和是否已配置令牌。

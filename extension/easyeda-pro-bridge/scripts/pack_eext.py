@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 import zipfile
 from pathlib import Path
 
@@ -25,6 +26,12 @@ def main() -> None:
         if readme_path.is_file():
             zf.write(readme_path, arcname="README.md")
 
+    # Windows may expose a legacy GBK stdout.  Workspace paths can contain
+    # characters outside that code page, so keep packaging successful and make
+    # the diagnostic representable instead of failing after the archive exists.
+    stdout = sys.stdout
+    if hasattr(stdout, "reconfigure"):
+        stdout.reconfigure(errors="backslashreplace")
     print(f"Packaged: {out_path} ({out_path.stat().st_size} bytes)")
 
 

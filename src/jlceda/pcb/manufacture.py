@@ -7,7 +7,7 @@ import io
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from jlceda.core.errors import ExportError, ValidationError
 from jlceda.core.geometry import (
@@ -18,7 +18,9 @@ from jlceda.core.geometry import (
     polygon_is_simple,
     rotate_point,
 )
+from jlceda.core.validation import require_non_negative
 from jlceda.lib.models import PadShape, PadType
+from jlceda.lib.registry import LIB_LibrariesList
 from jlceda.pcb.document import PCB_Document
 from jlceda.pcb.layers import PCB_LayerId, _coerce_layer_id
 from jlceda.pcb.pour_engine import CopperFace, PourClipResult, clip_pour
@@ -36,11 +38,15 @@ from jlceda.pcb.primitives import (
     distance_between_shapes,
     pad_to_shape,
 )
+from jlceda.pcb.step_export import StepExportOptions, StepExportReport, export_board_step
 from jlceda.pcb.vector_font import (
     ASCII_STROKE_GLYPHS as _STROKE_GLYPHS,
     FALLBACK_GLYPH as _FALLBACK_GLYPH,
     render_text_polylines,
 )
+
+if TYPE_CHECKING:
+    from jlceda.pcb.dfm_deep import DeepDfmRules, FabCapabilityProfile, PrototypeReviewReport
 
 _GERBER_FILENAMES: dict[int, str] = {
     int(PCB_LayerId.TOP_LAYER): "Gerber_TopLayer.GTL",
@@ -496,10 +502,14 @@ class PCB_ManufactureData:
         clipped_pours: bool,
         remove_islands: bool = True,
         clip_to_outline: bool = True,
+        solder_mask_expansion_mm: float = 0.0,
     ) -> str:
         """Internal renderer for both standard and boolean-clipped Gerber layers."""
         if not isinstance(board, PCB_Document):
             raise ValidationError("board must be a PCB_Document instance")
+        expansion = require_non_negative(
+            solder_mask_expansion_mm, "solder_mask_expansion_mm"
+        )
         lid = _coerce_layer_id(layer)
         layer_def = board.layer_stack.get_layer(lid)
 
@@ -564,8 +574,16 @@ class PCB_ManufactureData:
                         emit_pad = True
 
                     if emit_pad:
+                        pad_to_emit = pad
+                        if expansion > 0.0 and (is_top_mask or is_bottom_mask):
+                            pad_to_emit = pad.model_copy(
+                                update={
+                                    "width": pad.width + 2.0 * expansion,
+                                    "height": pad.height + 2.0 * expansion,
+                                }
+                            )
                         current_dcode = _emit_pad_to_gerber(
-                            apertures, body_lines, pad, w_pos, w_rot, current_dcode
+                            apertures, body_lines, pad_to_emit, w_pos, w_rot, current_dcode
                         )
 
                 # Component designator on matching silkscreen layer
@@ -608,8 +626,16 @@ class PCB_ManufactureData:
                 elif is_bottom_paste and prim.pad_type == PadType.SMD and prim.layer == int(PCB_LayerId.BOTTOM_LAYER):
                     emit_pad = True
                 if emit_pad:
+                    pad_to_emit = prim
+                    if expansion > 0.0 and (is_top_mask or is_bottom_mask):
+                        pad_to_emit = prim.model_copy(
+                            update={
+                                "width": prim.width + 2.0 * expansion,
+                                "height": prim.height + 2.0 * expansion,
+                            }
+                        )
                     current_dcode = _emit_pad_to_gerber(
-                        apertures, body_lines, prim, pos, prim.rotation, current_dcode
+                        apertures, body_lines, pad_to_emit, pos, prim.rotation, current_dcode
                     )
 
             elif isinstance(prim, PCB_PrimitiveLine):
@@ -700,6 +726,7 @@ class PCB_ManufactureData:
                             )
                     else:
                         _emit_polygon_region(body_lines, prim.points)
+                    body_lines.append("G04 END_POUR*")
 
             elif isinstance(prim, PCB_PrimitiveRegion):
                 if prim.layer == lid and prim.region_type == "SOLID":
@@ -751,9 +778,15 @@ class PCB_ManufactureData:
         self,
         board: PCB_Document,
         layer: int | PCB_LayerId,
+        solder_mask_expansion_mm: float = 0.0,
     ) -> str:
         """Render a single PCB layer into an RS-274X Gerber string."""
-        return self._render_gerber_layer(board, layer, clipped_pours=False)
+        return self._render_gerber_layer(
+            board,
+            layer,
+            clipped_pours=False,
+            solder_mask_expansion_mm=solder_mask_expansion_mm,
+        )
 
     def export_gerber_layer_clipped(
         self,
@@ -776,17 +809,25 @@ class PCB_ManufactureData:
         self,
         board: PCB_Document,
         output_dir: Path | str | None = None,
+        solder_mask_expansion_mm: float = 0.0,
     ) -> dict[str, str]:
         """Export all active Gerber layers into a filename->RS-274X mapping (and optional dir)."""
         if not isinstance(board, PCB_Document):
             raise ValidationError("board must be a PCB_Document instance")
+        expansion = require_non_negative(
+            solder_mask_expansion_mm, "solder_mask_expansion_mm"
+        )
 
         bundle: dict[str, str] = {}
         for layer_def in board.layer_stack.list_layers(copper_only=False):
             fname = _GERBER_FILENAMES.get(layer_def.layer_id)
             if fname is None:
                 continue
-            bundle[fname] = self.export_gerber_layer(board, layer_def.layer_id)
+            bundle[fname] = self.export_gerber_layer(
+                board,
+                layer_def.layer_id,
+                solder_mask_expansion_mm=expansion,
+            )
 
         if output_dir is not None:
             target_dir = Path(output_dir)
@@ -1109,10 +1150,14 @@ class PCB_ManufactureData:
         self,
         board: PCB_Document,
         output_dir: Path | str,
+        solder_mask_expansion_mm: float = 0.0,
     ) -> dict[str, Path]:
         """Export complete PCB manufacturing package (Gerbers, drill, BOM, CPL, netlist report)."""
         if not isinstance(board, PCB_Document):
             raise ValidationError("board must be a PCB_Document instance")
+        expansion = require_non_negative(
+            solder_mask_expansion_mm, "solder_mask_expansion_mm"
+        )
         _validate_outline_for_export(board)
 
         target_dir = Path(output_dir)
@@ -1122,7 +1167,11 @@ class PCB_ManufactureData:
             raise ExportError(f"Failed to create output directory {output_dir}: {exc}") from exc
 
         written: dict[str, Path] = {}
-        gerbers = self.export_gerber_bundle(board, output_dir=target_dir)
+        gerbers = self.export_gerber_bundle(
+            board,
+            output_dir=target_dir,
+            solder_mask_expansion_mm=expansion,
+        )
         for fname in gerbers:
             written[fname] = target_dir / fname
 
@@ -1167,3 +1216,31 @@ class PCB_ManufactureData:
         written["netlist_report.json"] = net_report_path
 
         return written
+
+    def export_step(
+        self,
+        board: PCB_Document,
+        options: StepExportOptions | None = None,
+    ) -> tuple[str, StepExportReport]:
+        """Export a PCB document and placed components to ISO-10303-21 STEP AP214 geometry."""
+        return export_board_step(board, options=options)
+
+    def review_prototype(
+        self,
+        board: PCB_Document,
+        output_dir: Path | str | None = None,
+        profile: FabCapabilityProfile | None = None,
+        rules: DeepDfmRules | None = None,
+        lib_registry: LIB_LibrariesList | None = None,
+        solder_mask_expansion_mm: float = 0.0,
+    ) -> PrototypeReviewReport:
+        """Run unified board-level DFM and deep Gerber/Excellon prototype manufacturing review."""
+        from jlceda.pcb.dfm_deep import PCB_DfmReviewer
+
+        reviewer = PCB_DfmReviewer(profile=profile, rules=rules)
+        return reviewer.review_prototype(
+            board,
+            output_dir=output_dir,
+            lib_registry=lib_registry,
+            solder_mask_expansion_mm=solder_mask_expansion_mm,
+        )

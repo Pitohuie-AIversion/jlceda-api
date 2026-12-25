@@ -26,7 +26,7 @@ where = ["src"]
 namespaces = true
 
 [tool.pytest.ini_options]
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 testpaths = ["tests"]
 markers = [
     "live_desktop: opt-in smoke tests against a running EasyEDA Pro desktop instance (set JLCEDA_LIVE_TEST=1)",

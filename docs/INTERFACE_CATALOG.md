@@ -1,8 +1,8 @@
 # 嘉立创EDA (`jlceda`) Core Design Interface Catalog
 
-Total declared interfaces: **190**
+Total declared interfaces: **213**
 
-## Unified Facade (`eda`) (8 interfaces)
+## Unified Facade (`eda`) (14 interfaces)
 
 | Interface ID | Class | Method | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -10,7 +10,13 @@ Total declared interfaces: **190**
 | `eda.EdaAPI.bind_board` | `EdaAPI` | `bind_board` | `(self, board_uuid: str) -> PCB_Document` | Flush any previously bound PCB board and bind board_uuid to pcb_Document. |
 | `eda.EdaAPI.bind_schematic` | `EdaAPI` | `bind_schematic` | `(self, page_uuid: str) -> SCH_Document` | Flush any previously bound schematic page and bind page_uuid to sch_Document. |
 | `eda.EdaAPI.catalog` | `EdaAPI` | `catalog` | `(self, domain: str \| None = None) -> list[CatalogEntry]` | Return interface catalog entries, optionally filtered by domain. |
+| `eda.EdaAPI.export_board_step` | `EdaAPI` | `export_board_step` | `(self, options: StepExportOptions \| None = None) -> tuple[str, StepExportReport]` | Export the active PCB document to ISO-10303-21 STEP AP214 3D geometry. |
+| `eda.EdaAPI.fetch_lcsc_footprint` | `EdaAPI` | `fetch_lcsc_footprint` | `(self, lcsc_part: str, online_client: LcscOnlineClient \| None = None) -> LIB_Footprint` | Fetch only the PCB footprint for an online LCSC part code. |
+| `eda.EdaAPI.fetch_lcsc_part` | `EdaAPI` | `fetch_lcsc_part` | `(self, lcsc_part: str, include_pricing: bool = True, online_client: LcscOnlineClient \| None = None) -> LcscComponentBundle` | Fetch an online LCSC component bundle (symbol, optional footprint, device, and quote). |
+| `eda.EdaAPI.import_lcsc_part` | `EdaAPI` | `import_lcsc_part` | `(self, lcsc_part: str, overwrite: bool = False, include_pricing: bool = True, online_client: LcscOnlineClient \| None = None) -> LcscComponentBundle` | Fetch an online LCSC part and import its symbol, footprint, and device into lib_LibrariesList. |
 | `eda.EdaAPI.load_project` | `EdaAPI` | `load_project` | `(self, epro_path: str \| Path) -> DMT_ProjectInfo` | Open an .epro archive, load its libraries, and bind first schematic page and board. |
+| `eda.EdaAPI.review_prototype_manufacturing` | `EdaAPI` | `review_prototype_manufacturing` | `(self, output_dir: Path \| str \| None = None, profile: FabCapabilityProfile \| None = None, rules: DeepDfmRules \| None = None, solder_mask_expansion_mm: float = 0.0) -> PrototypeReviewReport` | Run unified board-level DFM and deep Gerber/Excellon review on the active PCB. |
+| `eda.EdaAPI.search_lcsc_online` | `EdaAPI` | `search_lcsc_online` | `(self, query: str, page: int = 1, limit: int = 20, online_client: LcscOnlineClient \| None = None) -> list[LcscSearchHit]` | Search the online LCSC / EasyEDA Pro catalog. |
 | `eda.EdaAPI.sync_active_to_project` | `EdaAPI` | `sync_active_to_project` | `(self) -> None` | Flush bound schematic, bound board, and library registry back into DMT_Project. |
 | `eda.EdaAPI.sync_schematic_to_pcb` | `EdaAPI` | `sync_schematic_to_pcb` | `(self, auto_place_missing: bool = True) -> dict[str, Any]` | Flush active schematic, extract project-wide netlist, and ECO-sync onto pcb_Document. |
 | `eda.EdaAPI.verify_manifest` | `EdaAPI` | `verify_manifest` | `(self, strict: bool = False) -> dict[str, Any]` | Verify live interface catalog bindings, AST stub absence, and facade attributes. |
@@ -106,7 +112,7 @@ Total declared interfaces: **190**
 | `dmt.DMT_SelectControl.select` | `DMT_SelectControl` | `select` | `(self, doc_uuid: str, primitive_uuids: Sequence[str], append: bool = False) -> list[str]` | Select primitive UUIDs in a document, optionally appending to current selection. |
 | `dmt.DMT_SelectControl.set_active_document` | `DMT_SelectControl` | `set_active_document` | `(self, doc_uuid: str) -> None` | Set the currently active document UUID. |
 
-## Component Library Domain (`lib`) (18 interfaces)
+## Component Library Domain (`lib`) (29 interfaces)
 
 | Interface ID | Class | Method | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -118,6 +124,7 @@ Total declared interfaces: **190**
 | `lib.LIB_LibrariesList.get_footprint` | `LIB_LibrariesList` | `get_footprint` | `(self, uuid_or_name: str) -> LIB_Footprint` | Look up a registered footprint by UUID or name. |
 | `lib.LIB_LibrariesList.get_simulation_model` | `LIB_LibrariesList` | `get_simulation_model` | `(self, uuid_or_name: str) -> LIB_SimulationModel` | Look up a registered simulation model by UUID or name. |
 | `lib.LIB_LibrariesList.get_symbol` | `LIB_LibrariesList` | `get_symbol` | `(self, uuid_or_name: str) -> LIB_Symbol` | Look up a registered symbol by UUID or name. |
+| `lib.LIB_LibrariesList.import_lcsc_bundle` | `LIB_LibrariesList` | `import_lcsc_bundle` | `(self, bundle: LcscComponentBundle, overwrite: bool = False) -> LIB_Device` | Atomically register symbol, optional footprint, and device from an LcscComponentBundle. |
 | `lib.LIB_LibrariesList.import_library` | `LIB_LibrariesList` | `import_library` | `(self, data: dict[str, Any], overwrite: bool = False) -> int` | Import symbols, footprints, simulation models, and devices from a dictionary. |
 | `lib.LIB_LibrariesList.register_device` | `LIB_LibrariesList` | `register_device` | `(self, device: LIB_Device, overwrite: bool = False) -> LIB_Device` | Validate symbol/footprint/pin_map bindings and register a device. |
 | `lib.LIB_LibrariesList.register_footprint` | `LIB_LibrariesList` | `register_footprint` | `(self, footprint: LIB_Footprint, overwrite: bool = False) -> LIB_Footprint` | Validate and register a PCB footprint. |
@@ -128,6 +135,16 @@ Total declared interfaces: **190**
 | `lib.LIB_LibrariesList.validate_device_mapping` | `LIB_LibrariesList` | `validate_device_mapping` | `(self, device_uuid: str) -> list[str]` | Return validation issues for a registered device's symbol/footprint/pin_map. |
 | `lib.LIB_Symbol.get_pin` | `LIB_Symbol` | `get_pin` | `(self, pin_number: str) -> LIB_SymbolPin` | Return pin matching pin_number or raise NotFoundError. |
 | `lib.LIB_Symbol.validate_symbol` | `LIB_Symbol` | `validate_symbol` | `(self) -> list[str]` | Validate symbol integrity and return a list of issue messages. |
+| `lib.LcscOnlineClient.__init__` | `LcscOnlineClient` | `__init__` | `(self, *, timeout: float = 10.0, max_retries: int = 2, backoff_base_s: float = 0.3, max_retry_delay_s: float = 5.0, cache_ttl_seconds: float = 300.0, transport: HttpTransportFn \| None = None, sleep_fn: Callable[[float], None] = time.sleep, user_agent: str = ...) -> None` | Initialize LcscOnlineClient with configurable timeout, retry/backoff policy, TTL cache, and transport. |
+| `lib.LcscOnlineClient.fetch_component` | `LcscOnlineClient` | `fetch_component` | `(self, lcsc_part: str, *, include_pricing: bool = True) -> LcscComponentBundle` | Fetch online symbol, footprint, device binding, and optional pricing for an LCSC part. |
+| `lib.LcscOnlineClient.fetch_footprint` | `LcscOnlineClient` | `fetch_footprint` | `(self, lcsc_part: str) -> LIB_Footprint` | Fetch only the PCB footprint (LIB_Footprint) for an LCSC part code. |
+| `lib.LcscOnlineClient.fetch_quote` | `LcscOnlineClient` | `fetch_quote` | `(self, lcsc_part: str) -> LcscPartQuote` | Fetch live USD pricing, stock, MOQ, and metadata for an LCSC part code. |
+| `lib.LcscOnlineClient.search` | `LcscOnlineClient` | `search` | `(self, query: str, *, page: int = 1, limit: int = 20) -> list[LcscSearchHit]` | Search the online LCSC / EasyEDA Pro component catalog. |
+| `lib.LcscPricingClient.__init__` | `LcscPricingClient` | `__init__` | `(self, *, custom_quotes: Mapping[str, LcscPartQuote \| dict[str, Any]] \| None = None, fetcher: Callable[[str], dict[str, Any] \| LcscPartQuote \| None] \| None = None, online: bool = False, fallback_to_offline: bool = True, online_client: LcscOnlineClient \| None = None, timeout: float = 10.0) -> None` | Initialize LcscPricingClient with custom overrides, live online LCSC API, and offline fallback. |
+| `lib.LcscPricingClient.export_quote_csv` | `LcscPricingClient` | `export_quote_csv` | `(self, report: BomQuoteReport, output_path: str \| Path \| None = None) -> str` | Render a BomQuoteReport as UTF-8 CSV (and optionally write to disk). |
+| `lib.LcscPricingClient.lookup_part` | `LcscPricingClient` | `lookup_part` | `(self, lcsc_part: str) -> LcscPartQuote \| None` | Resolve an LCSC part code via custom catalog, live fetcher, online LCSC, or offline catalog. |
+| `lib.LcscPricingClient.quote_bom` | `LcscPricingClient` | `quote_bom` | `(self, bom_rows: Sequence[dict[str, Any]], *, boards_qty: int = 10) -> BomQuoteReport` | Price a grouped schematic or PCB BOM for boards_qty assembled boards. |
+| `lib.LcscPricingClient.unit_price_for_qty` | `LcscPricingClient` | `unit_price_for_qty` | `(self, quote: LcscPartQuote, qty: int) -> float` | Select the applicable volume-discounted unit price for qty pieces. |
 
 ## Schematic Domain (`sch`) (34 interfaces)
 
@@ -168,11 +185,15 @@ Total declared interfaces: **190**
 | `sch.SCH_SelectControl.select_components` | `SCH_SelectControl` | `select_components` | `(self, designators: Sequence[str] \| None = None) -> list[str]` | Select components on the bound sheet (all components if designators is None). |
 | `sch.SCH_SelectControl.select_primitives` | `SCH_SelectControl` | `select_primitives` | `(self, primitive_uuids: Sequence[str], append: bool = False) -> list[str]` | Validate primitive UUIDs against the bound schematic and select them. |
 
-## PCB Engine Domain (`pcb`) (49 interfaces)
+## PCB Engine Domain (`pcb`) (55 interfaces)
 
 | Interface ID | Class | Method | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
 | `pcb.PCB_DRC.check` | `PCB_DRC` | `check` | `(self, board: PCB_Document, rules: DrcRules \| None = None, raise_on_error: bool = False) -> DrcReport` | Execute DRC001-DRC009 on board and return DrcReport. |
+| `pcb.PCB_DfmReviewer.__init__` | `PCB_DfmReviewer` | `__init__` | `(self, profile: FabCapabilityProfile \| None = None, rules: DeepDfmRules \| None = None) -> None` | Initialize PCB_DfmReviewer with fabrication capability profile and deep DFM rules. |
+| `pcb.PCB_DfmReviewer.review_board` | `PCB_DfmReviewer` | `review_board` | `(self, board: PCB_Document, lib_registry: LIB_LibrariesList \| None = None) -> PrototypeReviewReport` | Run board-level complex DFM checks (DFM201-DFM210) on PCB_Document. |
+| `pcb.PCB_DfmReviewer.review_manufacturing_dir` | `PCB_DfmReviewer` | `review_manufacturing_dir` | `(self, output_dir: str \| Path) -> PrototypeReviewReport` | Run deep Gerber, Excellon, and BOM/CPL checks (DFM101-DFM114) on an output directory. |
+| `pcb.PCB_DfmReviewer.review_prototype` | `PCB_DfmReviewer` | `review_prototype` | `(self, board: PCB_Document, output_dir: str \| Path \| None = None, lib_registry: LIB_LibrariesList \| None = None, solder_mask_expansion_mm: float = 0.0) -> PrototypeReviewReport` | Execute combined board-level DFM and exported Gerber/Excellon prototype review. |
 | `pcb.PCB_Document.__init__` | `PCB_Document` | `__init__` | `(self, doc_uuid: str \| None = None, name: str = 'Board1', copper_layers: int = 2) -> None` | Initialize PCB_Document instance. |
 | `pcb.PCB_Document.compute_ratsnest` | `PCB_Document` | `compute_ratsnest` | `(self, net_name: str \| None = None) -> list[dict[str, Any]]` | Compute minimum-spanning-tree (MST) unrouted airwires across copper islands. |
 | `pcb.PCB_Document.create_arc` | `PCB_Document` | `create_arc` | `(self, center: Point2D \| tuple[float, float], radius: float, start_angle: float, end_angle: float, width: float, layer: int = 1, net_name: str \| None = None) -> PCB_PrimitiveArc` | Create and register a circular copper or graphic arc on the board. |
@@ -204,13 +225,15 @@ Total declared interfaces: **190**
 | `pcb.PCB_Layer.is_valid_layer` | `PCB_Layer` | `is_valid_layer` | `(self, layer_id: int) -> bool` | Return True if layer_id is defined and enabled in the current stackup. |
 | `pcb.PCB_Layer.list_layers` | `PCB_Layer` | `list_layers` | `(self, copper_only: bool = False) -> list[PCB_LayerDef]` | List active layers (optionally filtered to copper signal/inner layers). |
 | `pcb.PCB_Layer.set_copper_layers` | `PCB_Layer` | `set_copper_layers` | `(self, count: int) -> None` | Update active copper layer count (2, 4, or 6). |
-| `pcb.PCB_ManufactureData.export_all` | `PCB_ManufactureData` | `export_all` | `(self, board: PCB_Document, output_dir: Path \| str) -> dict[str, Path]` | Export complete PCB manufacturing package (Gerbers, drill, BOM, CPL, netlist report). |
+| `pcb.PCB_ManufactureData.export_all` | `PCB_ManufactureData` | `export_all` | `(self, board: PCB_Document, output_dir: Path \| str, solder_mask_expansion_mm: float = 0.0) -> dict[str, Path]` | Export complete PCB manufacturing package (Gerbers, drill, BOM, CPL, netlist report). |
 | `pcb.PCB_ManufactureData.export_bom_csv` | `PCB_ManufactureData` | `export_bom_csv` | `(self, board: PCB_Document, output_path: Path \| str \| None = None) -> str` | Export grouped PCB Bill of Materials CSV with UTF-8 encoding. |
 | `pcb.PCB_ManufactureData.export_cpl_csv` | `PCB_ManufactureData` | `export_cpl_csv` | `(self, board: PCB_Document, output_path: Path \| str \| None = None) -> str` | Export Component Placement List (Pick & Place) CSV with UTF-8 encoding. |
 | `pcb.PCB_ManufactureData.export_excellon_drill` | `PCB_ManufactureData` | `export_excellon_drill` | `(self, board: PCB_Document, output_path: Path \| str \| None = None) -> str` | Export Excellon M48 METRIC drill file covering vias, THT pads, NPTH pads, and holes. |
-| `pcb.PCB_ManufactureData.export_gerber_bundle` | `PCB_ManufactureData` | `export_gerber_bundle` | `(self, board: PCB_Document, output_dir: Path \| str \| None = None) -> dict[str, str]` | Export all active Gerber layers into a filename->RS-274X mapping (and optional dir). |
-| `pcb.PCB_ManufactureData.export_gerber_layer` | `PCB_ManufactureData` | `export_gerber_layer` | `(self, board: PCB_Document, layer: int \| PCB_LayerId) -> str` | Render a single PCB layer into an RS-274X Gerber string. |
+| `pcb.PCB_ManufactureData.export_gerber_bundle` | `PCB_ManufactureData` | `export_gerber_bundle` | `(self, board: PCB_Document, output_dir: Path \| str \| None = None, solder_mask_expansion_mm: float = 0.0) -> dict[str, str]` | Export all active Gerber layers into a filename->RS-274X mapping (and optional dir). |
+| `pcb.PCB_ManufactureData.export_gerber_layer` | `PCB_ManufactureData` | `export_gerber_layer` | `(self, board: PCB_Document, layer: int \| PCB_LayerId, solder_mask_expansion_mm: float = 0.0) -> str` | Render a single PCB layer into an RS-274X Gerber string. |
 | `pcb.PCB_ManufactureData.export_ipc_netlist_report` | `PCB_ManufactureData` | `export_ipc_netlist_report` | `(self, board: PCB_Document) -> dict[str, Any]` | Build structured IPC-style PCB net connectivity and ratsnest summary report. |
+| `pcb.PCB_ManufactureData.export_step` | `PCB_ManufactureData` | `export_step` | `(self, board: PCB_Document, options: StepExportOptions \| None = None) -> tuple[str, StepExportReport]` | Export a PCB document and placed components to ISO-10303-21 STEP AP214 geometry. |
+| `pcb.PCB_ManufactureData.review_prototype` | `PCB_ManufactureData` | `review_prototype` | `(self, board: PCB_Document, output_dir: Path \| str \| None = None, profile: FabCapabilityProfile \| None = None, rules: DeepDfmRules \| None = None, lib_registry: LIB_LibrariesList \| None = None, solder_mask_expansion_mm: float = 0.0) -> PrototypeReviewReport` | Run unified board-level DFM and deep Gerber/Excellon prototype manufacturing review. |
 | `pcb.PCB_PrimitiveComponent.get_pad` | `PCB_PrimitiveComponent` | `get_pad` | `(self, pad_number: str) -> PCB_PrimitivePad` | Return component pad matching pad_number or raise NotFoundError. |
 | `pcb.PCB_PrimitiveComponent.world_pad_position` | `PCB_PrimitiveComponent` | `world_pad_position` | `(self, pad_number: str) -> Point2D` | Compute pad world coordinates dynamically without mutating local pad.x/pad.y. |
 | `pcb.PCB_PrimitiveComponent.world_pad_rotation` | `PCB_PrimitiveComponent` | `world_pad_rotation` | `(self, pad: PCB_PrimitivePad) -> float` | Return effective world rotation angle in degrees for a component pad. |

@@ -134,3 +134,16 @@ class ExportError(JlcEdaError):
         details: dict[str, Any] | None = None,
     ) -> None:
         super().__init__(message, code=code, details=details)
+
+
+class OnlineFetchError(JlcEdaError):
+    """Raised when online LCSC/EasyEDA HTTP fetching, rate-limiting, or payload parsing fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str = "ONLINE_FETCH_ERROR",
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(message, code=code, details=details)

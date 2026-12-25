@@ -52,6 +52,8 @@ jlceda validate led_board.epro --json
 ```powershell
 jlceda export-mfg led_board.epro --board MainPCB --out .\mfg-check
 jlceda verify-mfg .\mfg-check --min-aperture 0.08 --min-drill 0.15 --json
+jlceda review-mfg led_board.epro --board MainPCB --fab-tier standard --report-md .\mfg-review.md --json
+jlceda verify-mfg led_board.epro --deep --fab-tier precision --solder-mask-expansion 0.05 --report-json .\mfg-review.json
 ```
 
 | 输出 | 核对内容 |
@@ -60,7 +62,7 @@ jlceda verify-mfg .\mfg-check --min-aperture 0.08 --min-drill 0.15 --json
 | BOM、CPL | 器件数量、位号、贴装坐标、角度与板面 |
 | `netlist_report.json` | 网络连接记录 |
 
-两个阈值分别是最小光圈尺寸和最小钻孔直径，单位均为 mm。请按板厂工艺调整。`verify-mfg` 检查导出结果，即使通过也应复核设计规则和生产预览。需要由桌面客户端导出时，使用[桌面导出命令](../extension/easyeda-pro-bridge/README.md#检查与导出)。
+两个阈值分别是最小光圈尺寸和最小钻孔直径，单位均为 mm。请按板厂工艺调整。`verify-mfg` 检查导出结果，`verify-mfg --deep` 与 `review-mfg` 进一步执行打样级复杂板 DFM 与 Gerber/Excellon 深度几何复核（覆盖线宽/间距、阻焊桥、丝印压焊盘、孔环、槽孔/NPTH 间距、酸角陷阱、孤岛铜皮、器件禁布区碰撞与 BOM/CPL 一致性），并输出推荐工艺等级及 Markdown/JSON 报告。需要由桌面客户端导出时，使用[桌面导出命令](../extension/easyeda-pro-bridge/README.md#检查与导出)。
 
 ## 自动布线、拼板与成本估算
 
@@ -71,14 +73,21 @@ jlceda autoroute led_board.epro --out routed.epro
 jlceda drc routed.epro --board MainPCB
 jlceda panelize led_board.epro --rows 2 --cols 2 --mode vcut --out panel.epro
 jlceda export-step led_board.epro --out board.step
+jlceda export-step led_board.epro --detail detailed --out board_detailed.step
 jlceda quote-bom led_board.epro --qty 10 --out quote.csv
+jlceda quote-bom led_board.epro --qty 10 --offline --out quote_offline.csv
+jlceda search-lcsc "AMS1117-3.3" --limit 5
+jlceda fetch-part C6186 --out c6186.json
+jlceda fetch-footprint C6186 --out c6186_fp.json
+jlceda import-part C6186 led_board.epro --out led_with_c6186.epro
 ```
 
 - **布线**。先查看 `remaining_airwires`。首页示例已经布线，出现 `0/0 nets routed` 属于预期结果。`--grid` 指定网格间距（mm），`--auto-place` 会在布线前调整器件布局。
 - **等长与差分对**。Python 脚本可从 `jlceda.pcb` 导入 `measure_net_length`、`check_matched_lengths`、`check_diff_pairs` 和 `tune_net_length`。参见[等长测试示例](../tests/test_pcb_length_tuning.py)。
 - **拼板**。示例生成两行两列的 V 割拼板。使用邮票孔时改为 `--mode mousebites`。`--rail` 指定上下工艺边宽度（mm）。
-- **三维导出**。`export-step` 离线生成 STEP AP214 文件。按实际板厚设置 `--thickness`，默认值为 1.6 mm。
-- **估价**。`--qty 10` 表示组装十块板。命令使用离线价格估算物料成本，留意 `Unpriced` 中未计价的条目。下单前请核实当前库存与实际价格。
+- **三维导出**。`export-step` 离线生成 STEP AP214 文件。按实际板厚设置 `--thickness`（默认 1.6 mm），使用 `--detail detailed` 可输出多实体精细器件封装（本体、1 脚倒角/缺口、弯脚/直插引脚、圆柱件）、板框槽孔/钻孔（`--include-holes/--no-include-holes`）及 AP214 表面着色（`--include-colors/--no-include-colors`）。
+- **估价**。`--qty 10` 表示组装十块板。`quote-bom` 默认启用立创商城实时报价与库存查询（`--online`），离线或网络不可达时回退内置目录；使用 `--offline` 强制仅用离线目录，使用 `--strict-online` 禁用离线回退。留意 `Unpriced` 中未计价的条目，下单前请核实当前库存与实际价格。
+- **在线元件与封装拉取**。`search-lcsc`、`fetch-part`、`fetch-footprint` 和 `import-part` 支持直接按立创料号检索和获取真实符号/封装并导入 `.epro` / `.epro2` 工程（原地更新需要 `--overwrite`；`.eprj2` / `.eprj3` 需配合 `--out` 另存）。
 
 ## Python 接口
 

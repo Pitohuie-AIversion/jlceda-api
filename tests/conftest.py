@@ -11,6 +11,8 @@ import tempfile
 import uuid
 from pathlib import Path
 
+from typing import Any
+
 import pytest
 from _pytest.cacheprovider import Cache
 from _pytest.tmpdir import TempPathFactory
@@ -76,6 +78,9 @@ def _ensure_cleanup_registered(path: Path) -> None:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config: pytest.Config) -> None:
+    if os.environ.get("JLCEDA_LIVE_TEST") != "1":
+        os.environ.setdefault("JLCEDA_LCSC_OFFLINE", "1")
+
     # 1. Ensure .venv/Scripts (or current interpreter bin dir) leads PATH so
     # subprocesses invoking "jlceda" or "jlceda-mcp" never hit global Anaconda residue.
     scripts_dir = str(Path(sys.executable).parent)
@@ -127,3 +132,29 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def pytest_unconfigure(config: pytest.Config) -> None:
     _cleanup_fallback_dirs()
+
+
+@pytest.fixture(autouse=True)
+def _enforce_lcsc_offline_in_pytest(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Block un-mocked live LCSC/EasyEDA HTTP calls during pytest unless JLCEDA_LIVE_TEST=1."""
+    if os.environ.get("JLCEDA_LIVE_TEST") == "1":
+        return
+
+    monkeypatch.setenv("JLCEDA_LCSC_OFFLINE", "1")
+    from jlceda.core.errors import OnlineFetchError
+    import jlceda.lib.lcsc_online as lcsc_online_mod
+
+    def _blocked_http_request(
+        method: str,
+        url: str,
+        headers: Any,
+        body: Any,
+        timeout: float,
+    ) -> Any:
+        raise OnlineFetchError(
+            "Offline mode enforced by pytest conftest (JLCEDA_LCSC_OFFLINE=1)",
+            code="NETWORK_ERROR",
+            details={"url": url},
+        )
+
+    monkeypatch.setattr(lcsc_online_mod, "default_http_request", _blocked_http_request)

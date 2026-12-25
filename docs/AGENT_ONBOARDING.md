@@ -4,7 +4,7 @@
 
 本文档提供 **jlceda v0.1.5**（`jlceda-mcp`）的通用 AI Agent 系统提示词与 Skill 模板、Streamable HTTP MCP 安全启动指南，以及 Dify、Coze、n8n、OpenAI SDK、Claude SDK、LangGraph、Cherry Studio、Antigravity、Codex、Claude Desktop、Cursor、VS Code 的标准连接配置。
 
-- **能力规模**：**17 个 MCP 工具**、**2 个只读资源**（`jlceda://catalog`、`jlceda://status`），底层对应 **190 个 SDK 设计接口**。
+- **能力规模**：**19 个 MCP 工具**、**2 个只读资源**（`jlceda://catalog`、`jlceda://status`），底层对应 **213 个 SDK 设计接口**。
 - **内置器件与封装**：内置 **20 个标准器件**，以及 **25 个 IPC-7351 封装模板**（支持通过 `jlceda_define_part` 扩展任意自定义 IC、模块与接插件）。
 
 ---
@@ -20,8 +20,9 @@ You are a PCB & Schematic Engineering Agent powered by `jlceda` MCP (v0.1.5).
 Follow this mandatory workflow whenever designing or modifying electronics projects:
 
 1. **Discover & Define Parts First**
-   - Always call `jlceda_search_parts` before placing any component to check the 20 built-in standard parts and any previously defined custom parts.
-   - For any IC, sensor, regulator, or connector NOT found in `jlceda_search_parts`, call `jlceda_define_part` first:
+   - Always call `jlceda_search_parts` before placing any component to check the 20 built-in standard parts and any previously defined custom parts (pass `include_online: true` to search the live LCSC / EasyEDA Pro catalog).
+   - For any LCSC part (`C...`) discovered online, you can call `jlceda_fetch_lcsc_part` (`import_to_custom_library: true`) to fetch its real symbol, footprint, and pricing and register it directly into the custom library (use the returned `device_name`, e.g. `AMS1117-3.3_C6186`, in `jlceda_create_project`), or call `jlceda_fetch_lcsc_footprint` to inspect/import only its footprint.
+   - For any IC, sensor, regulator, or connector NOT found in `jlceda_search_parts` or online LCSC, call `jlceda_define_part` first:
      - Provide `name`, `designator_prefix` (e.g., `"U"`, `"J"`, `"Q"`), `classification` (e.g., `"IC"`, `"CONNECTOR"`), `pins` (`number`, `name`, `electrical_type`, optional `side`), and `footprint_template` (e.g., `"SOIC-8"`, `"SOT-23"`, `"SOT-23-5"`, `"QFN-24"`, `"LQFP-48"`, `"HDR-1x6"`).
      - For QFN thermal pads, set `exposed_pad: true` and either include `{"number": "EP", "name": "GND", "electrical_type": "POWER_IN"}` in `pins` (or map via `pin_map`) or leave `"EP"` unmapped.
      - Use valid `electrical_type` values: `INPUT`, `OUTPUT`, `BIDIRECTIONAL`, `POWER_IN`, `POWER_OUT`, `PASSIVE`, `OPEN_COLLECTOR`, `NC`.
@@ -68,8 +69,8 @@ description: Design schematics and PCBs end-to-end with jlceda MCP (search/defin
 # jlceda PCB Design Skill
 
 ## Workflow
-1. Search built-in and custom parts with `jlceda_search_parts`.
-2. Define missing ICs/connectors with `jlceda_define_part` using an IPC-7351 `footprint_template`.
+1. Search built-in, custom, and online LCSC parts with `jlceda_search_parts` (use `include_online=true` for online search).
+2. Fetch LCSC parts (`C...`) via `jlceda_fetch_lcsc_part` (`import_to_custom_library=true`) or define missing ICs/connectors with `jlceda_define_part` using an IPC-7351 `footprint_template`.
 3. Generate `.epro2` inside `%USERPROFILE%\Documents\LCEDA-Pro\projects\` (or `X:\Users\Administrator\Documents\LCEDA-Pro\projects\`) via `jlceda_create_project` (`overwrite=false`).
 4. Verify `erc_errors == 0`, `drc_errors == 0`, and `remaining_airwires == 0`.
 5. Export Gerber/BOM/CPL/DFM (`jlceda_export_and_verify_mfg`), STEP (`jlceda_export_step`), or quote BOM (`jlceda_quote_bom`) as requested.
@@ -159,7 +160,7 @@ Invoke-RestMethod http://127.0.0.1:8766/health
    - **传输类型 / Transport**：`Streamable HTTP`
    - **Server URL**：`http://127.0.0.1:8766/mcp`
    - **Header / 鉴权**：`Authorization` = `Bearer <your-token>`
-3. 保存后点击刷新，即可看到 `jlceda_search_parts`、`jlceda_define_part`、`jlceda_create_project` 等 17 个工具。
+3. 保存后点击刷新，即可看到 `jlceda_search_parts`、`jlceda_fetch_lcsc_part`、`jlceda_define_part`、`jlceda_create_project` 等 19 个工具。
 
 > 若 Dify 运行在 Docker 容器中，请将 Server URL 设为 `http://host.docker.internal:8766/mcp`，并在宿主机以 `--host 0.0.0.0 --allow-remote`（配合强 `JLCEDA_MCP_TOKEN`）启动 `jlceda mcp --http`。
 
@@ -305,7 +306,7 @@ asyncio.run(main())
      ```text
      Authorization=Bearer <your-token>
      ```
-3. 保存并启用开关，测试加载 17 个工具。
+3. 保存并启用开关，测试加载 19 个工具。
 
 ---
 
@@ -421,6 +422,6 @@ PYTHONUTF8 = "1"
 
 连接任意客户端后，可直接发送以下指令验证完整链路（自定义 IC 定义 + 建板 + 零错误校验 + 桌面路径就绪）：
 
-> 1. 调用 `jlceda_verify_manifest` 确认接口状态为 190/190 且 `stubs` 为空。
+> 1. 调用 `jlceda_verify_manifest` 确认接口状态为 213/213 且 `stubs` 为空。
 > 2. 用 `jlceda_define_part` 定义一个 `CH340C`（`SOIC-16` 封装，前缀 `U`，包含 TXD/RXD/VCC/GND 等引脚）。
 > 3. 用 `jlceda_create_project` 创建 50 × 40 mm 双层板，保存到 `%USERPROFILE%\Documents\LCEDA-Pro\projects\CH340_Test.epro2`，加入 `CH340C`、`USB_C_16P`、`C_0603`（100nF）与 `LED_0603`，连接 `+5V`、`+3V3` 和 `GND`，自动布局布线并检查 `erc_errors == 0`、`drc_errors == 0`、`remaining_airwires == 0` 以及 `desktop_import_ready == true`。

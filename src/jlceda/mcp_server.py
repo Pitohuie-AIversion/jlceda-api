@@ -42,6 +42,7 @@ from jlceda.dmt.native import (
 )
 from jlceda.dmt.project import DMT_Project
 from jlceda.eda import EdaAPI
+from jlceda.lib.lcsc_online import LcscOnlineClient, normalize_lcsc_part
 from jlceda.lib.lcsc_pricing import LcscPricingClient
 from jlceda.lib.models import (
     LIB_Classification,
@@ -65,6 +66,12 @@ from jlceda.pcb.autoroute import (
     auto_place_components,
     auto_route_board,
 )
+from jlceda.pcb.dfm_deep import (
+    DeepDfmRules,
+    FabCapabilityProfile,
+    PCB_DfmReviewer,
+    format_prototype_review_markdown,
+)
 from jlceda.pcb.dfm_verify import DfmRules, verify_manufacturing_dir
 from jlceda.pcb.document import PCB_Document
 from jlceda.pcb.drc import PCB_DRC
@@ -80,7 +87,12 @@ from jlceda.pcb.length_tuning import (
 from jlceda.pcb.manufacture import PCB_ManufactureData
 from jlceda.pcb.panelize import PanelConfig, PanelSeparationMode, panelize_board
 from jlceda.pcb.primitives import PCB_PrimitiveComponent
-from jlceda.pcb.step_export import StepExportOptions, export_board_step, validate_step_text
+from jlceda.pcb.step_export import (
+    StepExportOptions,
+    export_board_step,
+    inspect_step_summary,
+    validate_step_text,
+)
 from jlceda.sch.erc import SCH_DRC
 from jlceda.sch.netlist import SCH_Netlist
 from jlceda.sch.primitives import SCH_PrimitiveComponent
@@ -140,6 +152,33 @@ def _check_outputs(name: str, args: dict[str, Any]) -> None:
             raise ValidationError("Specify tune_net and target_length_mm together.")
         if "output_path" in args and "tune_net" not in args:
             raise ValidationError("output_path requires tune_net and target_length_mm.")
+    if name in {"jlceda_fetch_lcsc_part", "jlceda_fetch_lcsc_footprint"}:
+        if "output_path" in args and not args.get("project_path"):
+            raise ValidationError("output_path requires project_path.")
+        if "output_path" in args:
+            suffix = Path(str(args["output_path"])).suffix.lower()
+            if suffix not in (".epro", ".epro2"):
+                raise ValidationError("Use .epro for SDK or native V2 and .epro2 for native V3.")
+        elif args.get("project_path"):
+            proj_path = Path(str(args["project_path"]))
+            is_readonly_suffix = proj_path.suffix.lower() in (".eprj2", ".eprj3")
+            is_readonly_fmt = False
+            if not is_readonly_suffix and proj_path.exists():
+                try:
+                    is_readonly_fmt = detect_archive_format(proj_path) in (
+                        ArchiveFormat.NATIVE_EPRJ2,
+                        ArchiveFormat.NATIVE_EPRJ3,
+                    )
+                except JlcEdaError:
+                    is_readonly_fmt = False
+            if is_readonly_suffix or is_readonly_fmt:
+                raise ValidationError(
+                    "Cannot write in-place to read-only .eprj2/.eprj3 project; specify output_path (.epro or .epro2)."
+                )
+            if not args.get("overwrite"):
+                raise ConflictError(
+                    f"Output exists: {proj_path}. Specify output_path or explicitly set overwrite=true."
+                )
     if name in {
         "jlceda_convert_project", "jlceda_create_project", "jlceda_autoroute",
         "jlceda_length_tuning", "jlceda_panelize",
@@ -152,6 +191,16 @@ def _check_outputs(name: str, args: dict[str, Any]) -> None:
                 fmt != "auto" and (fmt == "epro2") != (suffix == ".epro2")
             ):
                 raise ValidationError("Use .epro for SDK or native V2 and .epro2 for native V3.")
+    if name == "jlceda_export_and_verify_mfg" and "report_path" in args:
+        if not args.get("deep"):
+            raise ValidationError("report_path requires deep=True.")
+        rpt_path = Path(str(args["report_path"]))
+        if rpt_path.suffix.lower() not in (".md", ".markdown", ".json"):
+            raise ValidationError("report_path must use a .md, .markdown, or .json extension.")
+        if rpt_path.is_symlink() or (rpt_path.exists() and not args.get("overwrite")):
+            raise ConflictError(
+                f"Output exists: {rpt_path}. Choose a new path or explicitly set overwrite=true."
+            )
     if args.get("overwrite") or args.get("verify_only"):
         return
     for key in ("dst_path", "output_path", "output_csv", "output_dir"):
@@ -355,6 +404,7 @@ class JlcEdaMcpServer:
         bridge_url: str = _DEFAULT_BRIDGE_URL,
         token: str | None = None,
         custom_parts_path: Path | str | None = None,
+        online_client: LcscOnlineClient | None = None,
     ) -> None:
         url = urlsplit(bridge_url)
         if (url.scheme not in ("http", "https") or not url.hostname or url.username is not None
@@ -364,6 +414,7 @@ class JlcEdaMcpServer:
         if token is None:
             token = os.environ.get("JLCEDA_BRIDGE_TOKEN")
         self._token = (token or "").strip() or None
+        self._online_client: LcscOnlineClient | None = online_client
 
         raw_custom = (
             custom_parts_path
@@ -381,6 +432,8 @@ class JlcEdaMcpServer:
             "jlceda_catalog": self._tool_catalog,
             "jlceda_verify_manifest": self._tool_verify_manifest,
             "jlceda_search_parts": self._tool_search_parts,
+            "jlceda_fetch_lcsc_part": self._tool_fetch_lcsc_part,
+            "jlceda_fetch_lcsc_footprint": self._tool_fetch_lcsc_footprint,
             "jlceda_define_part": self._tool_define_part,
             "jlceda_inspect_project": self._tool_inspect_project,
             "jlceda_convert_project": self._tool_convert_project,
@@ -474,7 +527,7 @@ class JlcEdaMcpServer:
             {
                 "uri": "jlceda://catalog",
                 "name": "jlceda API Catalog",
-                "description": "Full machine-readable catalog of all 190 jlceda design interfaces.",
+                "description": "Full machine-readable catalog of all 213 jlceda design interfaces.",
                 "mimeType": "application/json",
             },
             {
@@ -620,7 +673,182 @@ class JlcEdaMcpServer:
                 if len(items) >= limit:
                     break
 
-        return {"count": len(items), "parts": items}
+        return {"count": len(items), "parts": items} if not args.get("include_online") else {
+            "count": len(items),
+            "parts": items,
+            **self._search_online_parts(
+                query=query,
+                lcsc_part=lcsc_part,
+                online_limit=int(args.get("online_limit", 10)),
+                timeout=float(args.get("timeout", 10.0)),
+            ),
+        }
+
+    def _get_online_client(self, timeout: float = 10.0) -> LcscOnlineClient:
+        if self._online_client is not None:
+            return self._online_client
+        return LcscOnlineClient(timeout=timeout)
+
+    def _search_online_parts(
+        self,
+        *,
+        query: str,
+        lcsc_part: str | None,
+        online_limit: int,
+        timeout: float,
+    ) -> dict[str, Any]:
+        online_query = query.strip() or (str(lcsc_part).strip() if lcsc_part else "")
+        if not online_query:
+            return {"online_count": 0, "online_parts": []}
+        hits = self._get_online_client(timeout).search(online_query, limit=online_limit)
+        online_items = [hit.model_dump(mode="json") for hit in hits]
+        return {"online_count": len(online_items), "online_parts": online_items}
+
+    def _save_project_preserving_format(
+        self,
+        project: DMT_Project,
+        info: DMT_ProjectInfo,
+        source_format: ArchiveFormat,
+        dest: Path,
+    ) -> tuple[Path, str]:
+        dest_suffix = dest.suffix.lower()
+        if dest_suffix == ".epro2":
+            rep = write_native_project(
+                info,
+                dest,
+                target_format=ArchiveFormat.NATIVE_EPRO2,
+                overwrite=True,
+            )
+            return Path(rep.output_path), rep.target_format.value
+        if source_format == ArchiveFormat.NATIVE_EPRO_V2:
+            rep = write_native_project(
+                info,
+                dest,
+                target_format=ArchiveFormat.NATIVE_EPRO_V2,
+                overwrite=True,
+            )
+            return Path(rep.output_path), rep.target_format.value
+        return project.save_project(dest, overwrite=True), ArchiveFormat.JLCEDA_EPRO.value
+
+    def _tool_fetch_lcsc_part(self, args: dict[str, Any]) -> dict[str, Any]:
+        lcsc_part = str(args["lcsc_part"]).strip()
+        include_pricing = bool(args.get("include_pricing", True))
+        import_to_custom = bool(args.get("import_to_custom_library", False))
+        overwrite = bool(args.get("overwrite", False))
+        timeout = float(args.get("timeout", 10.0))
+
+        bundle = self._get_online_client(timeout).fetch_component(
+            lcsc_part,
+            include_pricing=include_pricing,
+        )
+
+        if import_to_custom:
+            with self._lib_lock:
+                backup = self._custom_library.export_library()
+                try:
+                    self._custom_library.import_lcsc_bundle(bundle, overwrite=overwrite)
+                    self._save_custom_parts_locked()
+                except Exception:
+                    self._custom_library = LIB_LibrariesList(include_standard_parts=False)
+                    self._custom_library.import_library(backup, overwrite=True)
+                    raise
+
+        saved_path_str: str | None = None
+        saved_format: str | None = None
+        proj_raw = args.get("project_path")
+        if proj_raw:
+            proj_path = Path(str(proj_raw))
+            project, info, lib_reg, _, _ = load_project_bundle(proj_path)
+            try:
+                source_format = detect_archive_format(proj_path)
+                lib_reg.import_lcsc_bundle(bundle, overwrite=overwrite)
+                info.libraries = lib_reg.export_library()
+                dest = Path(str(args["output_path"])) if args.get("output_path") else proj_path
+                saved_path, saved_format = self._save_project_preserving_format(
+                    project, info, source_format, dest
+                )
+                saved_path_str = str(saved_path)
+            finally:
+                project.close_project()
+
+        return {
+            "ok": True,
+            "lcsc_part": bundle.lcsc_part,
+            "title": bundle.title,
+            "device_name": bundle.device.name,
+            "device_uuid": bundle.device.uuid,
+            "symbol_name": bundle.symbol.name,
+            "symbol_uuid": bundle.symbol.uuid,
+            "footprint_name": bundle.footprint.name if bundle.footprint is not None else None,
+            "footprint_uuid": bundle.footprint.uuid if bundle.footprint is not None else None,
+            "mpn": bundle.mpn,
+            "manufacturer": bundle.manufacturer,
+            "description": bundle.description,
+            "package": bundle.package,
+            "classification": bundle.classification.value,
+            "jlcpcb_part_class": bundle.jlcpcb_part_class,
+            "datasheet_url": bundle.datasheet_url,
+            "product_url": bundle.product_url,
+            "uuid_3d": bundle.uuid_3d,
+            "is_virtual": bundle.device.is_virtual,
+            "pin_count": len(bundle.symbol.pins),
+            "pad_count": len(bundle.footprint.pads) if bundle.footprint is not None else 0,
+            "pins": [p.pin_number for p in bundle.symbol.pins],
+            "pads": [p.pad_number for p in bundle.footprint.pads] if bundle.footprint is not None else [],
+            "pin_map": dict(bundle.device.pin_map),
+            "quote": bundle.quote.model_dump(mode="json") if bundle.quote is not None else None,
+            "warnings": list(bundle.warnings),
+            "source": bundle.source,
+            "imported_to_custom_library": import_to_custom,
+            "persisted_path": (
+                str(self._custom_parts_path)
+                if (import_to_custom and self._custom_parts_path is not None)
+                else None
+            ),
+            "output_path": saved_path_str,
+            "format": saved_format,
+        }
+
+    def _tool_fetch_lcsc_footprint(self, args: dict[str, Any]) -> dict[str, Any]:
+        lcsc_part = str(args["lcsc_part"]).strip()
+        code = normalize_lcsc_part(lcsc_part)
+        overwrite = bool(args.get("overwrite", False))
+        timeout = float(args.get("timeout", 10.0))
+
+        footprint = self._get_online_client(timeout).fetch_footprint(code)
+
+        saved_path_str: str | None = None
+        saved_format: str | None = None
+        proj_raw = args.get("project_path")
+        if proj_raw:
+            proj_path = Path(str(proj_raw))
+            project, info, lib_reg, _, _ = load_project_bundle(proj_path)
+            try:
+                source_format = detect_archive_format(proj_path)
+                lib_reg.register_footprint(footprint, overwrite=overwrite)
+                info.libraries = lib_reg.export_library()
+                dest = Path(str(args["output_path"])) if args.get("output_path") else proj_path
+                saved_path, saved_format = self._save_project_preserving_format(
+                    project, info, source_format, dest
+                )
+                saved_path_str = str(saved_path)
+            finally:
+                project.close_project()
+
+        return {
+            "ok": True,
+            "lcsc_part": code,
+            "name": footprint.name,
+            "uuid": footprint.uuid,
+            "pad_count": len(footprint.pads),
+            "pads": [p.model_dump(mode="json") for p in footprint.pads],
+            "courtyard": footprint.courtyard.model_dump(mode="json") if footprint.courtyard is not None else None,
+            "silkscreen_count": len(footprint.silkscreen),
+            "step_model": footprint.step_model,
+            "warnings": [],
+            "output_path": saved_path_str,
+            "format": saved_format,
+        }
 
     def _tool_define_part(self, args: dict[str, Any]) -> dict[str, Any]:
         name = str(args["name"]).strip()
@@ -1222,46 +1450,112 @@ class JlcEdaMcpServer:
     def _tool_export_and_verify_mfg(self, args: dict[str, Any]) -> dict[str, Any]:
         out_dir = Path(str(args["output_dir"]))
         verify_only = bool(args.get("verify_only", False))
+        deep = bool(args.get("deep", False))
+        expansion = float(args.get("solder_mask_expansion_mm", 0.0))
         rules = DfmRules(
             min_aperture_mm=float(args.get("min_aperture_mm", 0.08)),
             min_drill_mm=float(args.get("min_drill_mm", 0.15)),
         )
         exported_files: list[str] = []
+        board_for_deep: PCB_Document | None = None
+        lib_for_deep: LIB_LibrariesList | None = None
         if not verify_only:
             proj_raw = args.get("project_path")
             if not proj_raw:
                 raise ValidationError("project_path is required when verify_only is False.")
-            project, info, _, _, pcb_docs = load_project_bundle(Path(str(proj_raw)))
+            project, info, lib_reg, _, pcb_docs = load_project_bundle(Path(str(proj_raw)))
             try:
                 _, board = select_board(info, pcb_docs, args.get("board"))
-                written = PCB_ManufactureData().export_all(board, out_dir)
+                written = PCB_ManufactureData().export_all(
+                    board, out_dir, solder_mask_expansion_mm=expansion
+                )
                 exported_files = sorted(written.keys())
+                if deep:
+                    board_for_deep = board
+                    lib_for_deep = lib_reg
             finally:
                 project.close_project()
         dfm_report = verify_manufacturing_dir(out_dir, rules=rules)
-        return {
+        result: dict[str, Any] = {
             "output_dir": str(out_dir),
             "exported_files": exported_files,
             "dfm": dfm_report.model_dump(mode="json"),
         }
+        if not deep:
+            return result
+
+        fab_tier = str(args.get("fab_tier", "standard")).strip().lower()
+        thickness = float(args.get("board_thickness_mm", 1.6))
+        profile = (
+            FabCapabilityProfile.precision(board_thickness_mm=thickness)
+            if fab_tier == "precision"
+            else FabCapabilityProfile.standard(board_thickness_mm=thickness)
+        )
+        deep_rules = DeepDfmRules(
+            min_aperture_mm=float(args.get("min_aperture_mm", 0.08)),
+            min_trace_width_mm=args.get("min_trace_width_mm"),
+            min_trace_space_mm=args.get("min_trace_space_mm"),
+            min_drill_mm=args.get("min_drill_mm"),
+            min_annular_ring_mm=args.get("min_annular_ring_mm"),
+            min_solder_mask_bridge_mm=args.get("min_solder_mask_bridge_mm"),
+        )
+        reviewer = PCB_DfmReviewer(profile=profile, rules=deep_rules)
+        if board_for_deep is not None:
+            proto_report = reviewer.review_prototype(
+                board_for_deep,
+                output_dir=out_dir,
+                lib_registry=lib_for_deep,
+                solder_mask_expansion_mm=expansion,
+            )
+        else:
+            proto_report = reviewer.review_manufacturing_dir(out_dir)
+        result["prototype_review"] = proto_report.model_dump(mode="json")
+
+        rpt_raw = args.get("report_path")
+        if rpt_raw:
+            rpt_path = Path(str(rpt_raw))
+            rpt_path.parent.mkdir(parents=True, exist_ok=True)
+            if rpt_path.suffix.lower() == ".json":
+                rpt_path.write_text(
+                    json.dumps(
+                        proto_report.model_dump(mode="json"),
+                        ensure_ascii=False,
+                        indent=2,
+                        allow_nan=False,
+                    ),
+                    encoding="utf-8",
+                )
+            else:
+                rpt_path.write_text(
+                    format_prototype_review_markdown(proto_report),
+                    encoding="utf-8",
+                )
+            result["report_path"] = str(rpt_path.resolve())
+        return result
 
     def _tool_export_step(self, args: dict[str, Any]) -> dict[str, Any]:
         proj_path = Path(str(args["project_path"]))
         out_path = Path(str(args["output_path"]))
         opts = StepExportOptions(
             board_thickness_mm=float(args.get("board_thickness_mm", 1.6)),
+            default_component_height_mm=float(args.get("default_component_height_mm", 1.2)),
             include_components=bool(args.get("include_components", True)),
             output_path=out_path,
+            detail_level=str(args.get("detail_level", "standard")),  # type: ignore[arg-type]
+            include_holes=bool(args.get("include_holes", True)),
+            include_colors=bool(args.get("include_colors", True)),
         )
         project, info, _, _, pcb_docs = load_project_bundle(proj_path)
         try:
             entry, board = select_board(info, pcb_docs, args.get("board"))
             step_text, export_rep = export_board_step(board, opts)
             val_rep = validate_step_text(step_text)
+            geom_summary = inspect_step_summary(step_text)
             return {
                 "board": entry.name,
                 "export": export_rep.model_dump(mode="json"),
                 "validation": val_rep.model_dump(mode="json"),
+                "geometry_summary": geom_summary,
             }
         finally:
             project.close_project()
@@ -1270,10 +1564,18 @@ class JlcEdaMcpServer:
         proj_path = Path(str(args["project_path"]))
         qty = int(args.get("boards_qty", 10))
         out_csv = args.get("output_csv")
+        online = bool(args.get("online", True))
+        strict_online = bool(args.get("strict_online", False))
+        timeout = float(args.get("timeout", 10.0))
         project, _, lib_reg, sch_docs, pcb_docs = load_project_bundle(proj_path)
         try:
             bom_rows = extract_project_bom_rows(sch_docs, pcb_docs, lib_reg)
-            client = LcscPricingClient()
+            client = LcscPricingClient(
+                online=online,
+                fallback_to_offline=not strict_online,
+                online_client=self._online_client,
+                timeout=timeout,
+            )
             report = client.quote_bom(bom_rows, boards_qty=qty)
             csv_path: str | None = None
             if out_csv:

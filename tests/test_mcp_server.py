@@ -14,6 +14,8 @@ import pytest
 from jsonschema import Draft202012Validator
 
 from jlceda import EdaAPI
+from jlceda._mcp_tools import tool_definitions
+from jlceda.catalog import INTERFACE_CATALOG
 from jlceda.core.geometry import distance_point_to_point
 from jlceda.mcp_server import JlcEdaMcpServer, SCH_GRID_MM, SCH_STUB_LEN_MM, _classify_net_flag_type
 from jlceda.sch.primitives import SCH_PrimitiveComponent, SCH_PrimitiveNetFlag, SCH_PrimitiveWire
@@ -58,11 +60,13 @@ def test_mcp_protocol_handshake_resources_and_errors() -> None:
         "result": {},
     }
 
-    # Tools list: 17 valid schemas
+    # Tools list: all tool definitions have valid schemas
     tools_resp = server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     assert tools_resp is not None
     tools = tools_resp["result"]["tools"]
-    assert len(tools) == 17
+    assert len(tools) == len(tool_definitions()) == 19
+    tool_names = {t["name"] for t in tools}
+    assert {"jlceda_fetch_lcsc_part", "jlceda_fetch_lcsc_footprint"}.issubset(tool_names)
     for tool in tools:
         assert tool["name"].startswith("jlceda_")
         assert tool["inputSchema"]["type"] == "object"
@@ -79,7 +83,7 @@ def test_mcp_protocol_handshake_resources_and_errors() -> None:
     )
     assert cat_read is not None
     catalog_data = json.loads(cat_read["result"]["contents"][0]["text"])
-    assert len(catalog_data) == 190
+    assert len(catalog_data) == len(INTERFACE_CATALOG) == 213
 
     stat_read = server.handle_message(
         {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "jlceda://status"}}
@@ -87,7 +91,7 @@ def test_mcp_protocol_handshake_resources_and_errors() -> None:
     assert stat_read is not None
     status_data = json.loads(stat_read["result"]["contents"][0]["text"])
     assert status_data["manifest_ok"] is True
-    assert status_data["verified_entries"] == 190
+    assert status_data["verified_entries"] == len(INTERFACE_CATALOG) == 213
 
     # Unknown resource -> -32002
     bad_res = server.handle_message(
@@ -363,7 +367,7 @@ def test_mcp_cli_and_module_stdio_subprocess() -> None:
     assert len(lines) == 3
     r_init, r_list, r_call = (json.loads(ln) for ln in lines)
     assert r_init["result"]["protocolVersion"] == "2025-03-26"
-    assert len(r_list["result"]["tools"]) == 17
+    assert len(r_list["result"]["tools"]) == len(tool_definitions()) == 19
     assert r_call["result"]["isError"] is False
     assert json.loads(r_call["result"]["content"][0]["text"])["ok"] is True
 
@@ -377,7 +381,7 @@ def test_mcp_cli_and_module_stdio_subprocess() -> None:
         check=False,
     )
     assert p_cli.returncode == 0, p_cli.stderr
-    assert len(json.loads(p_cli.stdout)) == 17
+    assert len(json.loads(p_cli.stdout)) == len(tool_definitions()) == 19
 
 
 def test_modern_discovery_and_version_errors() -> None:

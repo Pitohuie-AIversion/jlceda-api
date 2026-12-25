@@ -15,7 +15,7 @@
 | 我想做什么 | 从这里开始 |
 | --- | --- |
 | 跑通第一个工程 | [安装](#安装)后运行 [LED 示例](examples/led_board.py) |
-| 接入 AI Agent / 复制提示词与 HTTP 配置 | [AI / MCP 指南](docs/MCP_AI_GUIDE.md) · [Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md) |
+| 接入 AI Agent / 复制提示词与 HTTP 配置 | [AI / MCP 指南](docs/MCP_AI_GUIDE.md) · [Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md) · [云端多租户部署](docs/CLOUD_DEPLOYMENT.md) |
 | 检查已有工程、转换格式或导出生产资料 | [工程操作指南](docs/USAGE.md) |
 | 自动布线、拼板、导出 STEP 或估算 BOM 成本 | [PCB 操作示例](docs/USAGE.md#自动布线拼板与成本估算) |
 | 连接桌面客户端 | [下载插件 v0.1.5](extension/easyeda-pro-bridge/jlceda-python-bridge-0.1.5.eext) · [安装、连接与排错](extension/easyeda-pro-bridge/README.md) |

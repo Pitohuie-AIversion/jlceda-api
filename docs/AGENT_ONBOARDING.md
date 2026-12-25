@@ -1,6 +1,6 @@
 # AI Agent 接入与提示词指南（Onboarding）
 
-[返回首页](../README.md) · [AI / MCP 接入指南](MCP_AI_GUIDE.md) · [工程操作指南](USAGE.md) · [桌面插件](../extension/easyeda-pro-bridge/README.md) · [Python 接口目录](INTERFACE_CATALOG.md)
+[返回首页](../README.md) · [AI / MCP 接入指南](MCP_AI_GUIDE.md) · [云端部署指南](CLOUD_DEPLOYMENT.md) · [工程操作指南](USAGE.md) · [桌面插件](../extension/easyeda-pro-bridge/README.md) · [Python 接口目录](INTERFACE_CATALOG.md)
 
 本文档提供 **jlceda v0.1.5**（`jlceda-mcp`）的通用 AI Agent 系统提示词与 Skill 模板、Streamable HTTP MCP 安全启动指南，以及 Dify、Coze、n8n、OpenAI SDK、Claude SDK、LangGraph、Cherry Studio、Antigravity、Codex、Claude Desktop、Cursor、VS Code 的标准连接配置。
 

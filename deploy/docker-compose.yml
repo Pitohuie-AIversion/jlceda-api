@@ -1,0 +1,60 @@
+services:
+  jlceda-mcp:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: jlceda-mcp:0.1.5
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    environment:
+      # Recommended: multi-user hashed API key store mounted read-only under /data/config
+      JLCEDA_MCP_USERS_FILE: /data/config/users.json
+      JLCEDA_MCP_AUDIT_LOG: /data/logs/audit.jsonl
+      JLCEDA_MCP_RATE_LIMIT_RPM: "120"
+      JLCEDA_MCP_ALLOWED_HOSTS: ${JLCEDA_MCP_ALLOWED_HOSTS:-mcp.example.com,localhost,127.0.0.1,jlceda-mcp}
+      JLCEDA_MCP_ALLOWED_ORIGINS: ${JLCEDA_MCP_ALLOWED_ORIGINS:-https://mcp.example.com}
+      # Optional: uncomment if running offline without outbound LCSC requests
+      # JLCEDA_LCSC_OFFLINE: "1"
+    volumes:
+      - ./users.json:/data/config/users.json:ro
+      - jlceda_workspaces:/data/workspaces
+      - jlceda_logs:/data/logs
+    expose:
+      - "8766"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    cpus: 1.0
+    networks:
+      - mcp_internal
+
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - jlceda-mcp
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      MCP_DOMAIN: ${MCP_DOMAIN:-mcp.example.com}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - mcp_internal
+
+volumes:
+  jlceda_workspaces:
+  jlceda_logs:
+  caddy_data:
+  caddy_config:
+
+networks:
+  mcp_internal:
+    driver: bridge

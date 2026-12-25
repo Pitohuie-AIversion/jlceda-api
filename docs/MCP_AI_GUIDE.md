@@ -56,6 +56,7 @@ jlceda mcp --http --host 127.0.0.1 --port 8766
 - 端点地址为 `http://127.0.0.1:8766/mcp`，默认开启 **Bearer Token 鉴权**（自动生成高强度随机令牌并在启动时打印一次，也可通过 `--auth-token` 或 `JLCEDA_MCP_TOKEN` 指定）。
 - 客户端需携带请求头 `Authorization: Bearer <token>`；`GET /health` 仅用于存活探针，不暴露令牌。
 - 完整的 Dify / Coze / n8n / OpenAI / Claude / LangGraph / Cherry Studio HTTP 配置配方及安全参数（`--allow-remote`、`--custom-parts-file` 等）见 [AI Agent 接入与提示词指南](AGENT_ONBOARDING.md#2-streamable-http-mcp-启动与安全指南)。
+- 团队共享与公网 HTTPS 多租户部署（哈希 API Key、RBAC 权限隔离、工作区路径沙箱、限流、审计日志、Docker Compose + Caddy/Nginx）见 [云端部署与多租户安全指南](CLOUD_DEPLOYMENT.md)。
 
 界面会随版本变化。保存后刷新工具列表，或重启客户端。以下请求可检查连接，不会改动本地工程。
 

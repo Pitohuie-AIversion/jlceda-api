@@ -2005,14 +2005,64 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="Bearer token for --http mode (defaults to JLCEDA_MCP_TOKEN env var; auto-generated if omitted).",
     )
     parser.add_argument(
+        "--auth-config",
+        default=os.environ.get("JLCEDA_MCP_USERS_FILE"),
+        help="Path to multi-user hashed API key JSON config for --http mode (RBAC + workspace sandboxing).",
+    )
+    parser.add_argument(
+        "--init-users",
+        default=None,
+        help="Generate a bootstrap multi-user hashed API key JSON file and exit.",
+    )
+    parser.add_argument(
         "--no-auth",
         action="store_true",
-        help="Disable Bearer authentication on loopback --http (rejected with --allow-remote).",
+        help="Disable Bearer authentication on loopback --http (rejected with --allow-remote or --auth-config).",
     )
     parser.add_argument(
         "--allow-remote",
         action="store_true",
         help="Allow binding --http to non-loopback host addresses (requires authentication).",
+    )
+    parser.add_argument(
+        "--allowed-origin",
+        action="append",
+        default=None,
+        help="Repeatable allowed HTTP(S) Origin for CORS/CSRF protection (or JLCEDA_MCP_ALLOWED_ORIGINS CSV).",
+    )
+    parser.add_argument(
+        "--allowed-host",
+        action="append",
+        default=None,
+        help="Repeatable allowed HTTP Host pattern for DNS-rebinding defense (or JLCEDA_MCP_ALLOWED_HOSTS CSV).",
+    )
+    parser.add_argument(
+        "--rate-limit-rpm",
+        type=int,
+        default=int(os.environ["JLCEDA_MCP_RATE_LIMIT_RPM"])
+        if os.environ.get("JLCEDA_MCP_RATE_LIMIT_RPM")
+        else None,
+        help="Optional per-user (or per-IP) sliding-window request limit per minute for --http mode.",
+    )
+    parser.add_argument(
+        "--audit-log",
+        default=os.environ.get("JLCEDA_MCP_AUDIT_LOG"),
+        help="Optional JSONL audit log path for --http mode.",
+    )
+    parser.add_argument(
+        "--tls-cert",
+        default=os.environ.get("JLCEDA_MCP_TLS_CERT"),
+        help="Optional TLS certificate PEM file for native HTTPS in --http mode.",
+    )
+    parser.add_argument(
+        "--tls-key",
+        default=os.environ.get("JLCEDA_MCP_TLS_KEY"),
+        help="Optional TLS private key PEM file for native HTTPS in --http mode.",
+    )
+    parser.add_argument(
+        "--trust-proxy-headers",
+        action="store_true",
+        help="Trust first valid IP in X-Forwarded-For behind a reverse proxy.",
     )
     parser.add_argument(
         "--custom-parts-file",
@@ -2034,8 +2084,40 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     ns = parser.parse_args(list(argv) if argv is not None else None)
 
+    from jlceda.mcp_auth import ApiKeyStore, init_users_config_file
+
+    if ns.init_users:
+        _configure_stdio_utf8()
+        try:
+            dest_path, key_id, raw_admin_token = init_users_config_file(ns.init_users)
+        except JlcEdaError as exc:
+            sys.stderr.write(f"Error [{exc.code}]: {exc.message}\n")
+            sys.stderr.flush()
+            return 1
+        if ns.as_json:
+            print(
+                json.dumps(
+                    {
+                        "event": "users_initialized",
+                        "path": str(dest_path.resolve()),
+                        "user_id": "admin",
+                        "key_id": key_id,
+                        "generated_admin_token": raw_admin_token,
+                    },
+                    ensure_ascii=False,
+                ),
+                flush=True,
+            )
+        else:
+            print(f"Initialized auth config -> {dest_path.resolve()}")
+            print(f"  User / Key ID: admin ({key_id})")
+            print(f"  Admin Token:   {raw_admin_token} (shown once; SHA-256 stored)", flush=True)
+        return 0
+
     if ns.no_auth and ns.allow_remote:
         parser.error("Cannot combine --no-auth with --allow-remote.")
+    if ns.no_auth and ns.auth_config:
+        parser.error("Cannot combine --no-auth with --auth-config.")
 
     try:
         server = JlcEdaMcpServer(
@@ -2078,18 +2160,50 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("--auth-token must not be empty or whitespace-only.")
         effective_auth_token = stripped_auth
 
+    if ns.auth_config and effective_auth_token is not None:
+        parser.error("Cannot combine --auth-config with --auth-token / JLCEDA_MCP_TOKEN.")
+
+    def _csv_env(name: str) -> list[str] | None:
+        raw = os.environ.get(name)
+        if not raw:
+            return None
+        items = [part.strip() for part in raw.split(",") if part.strip()]
+        return items or None
+
+    effective_origins = (
+        ns.allowed_origin
+        if ns.allowed_origin is not None
+        else _csv_env("JLCEDA_MCP_ALLOWED_ORIGINS")
+    )
+    effective_hosts = (
+        ns.allowed_host
+        if ns.allowed_host is not None
+        else _csv_env("JLCEDA_MCP_ALLOWED_HOSTS")
+    )
+
     from jlceda.mcp_http import JlcEdaHttpMcpServer
 
     http_server: JlcEdaHttpMcpServer | None = None
+    auth_store: ApiKeyStore | None = None
     try:
+        if ns.auth_config:
+            auth_store = ApiKeyStore.from_json_file(ns.auth_config)
         http_server = JlcEdaHttpMcpServer(
             server,
             host=ns.host,
             port=ns.port,
             path=ns.path,
             auth_token=effective_auth_token,
+            auth_store=auth_store,
             require_auth=not ns.no_auth,
             allow_remote=ns.allow_remote,
+            allowed_origins=effective_origins,
+            allowed_hosts=effective_hosts,
+            rate_limit_rpm=ns.rate_limit_rpm,
+            audit_log_path=ns.audit_log,
+            tls_certfile=ns.tls_cert,
+            tls_keyfile=ns.tls_key,
+            trust_proxy_headers=ns.trust_proxy_headers,
         )
         if ns.print_config:
             payload = server.http_client_config(
@@ -2116,7 +2230,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         sys.stderr.flush()
         return 1
 
-    auto_generated = http_server.require_auth and effective_auth_token is None
+    auto_generated = (
+        http_server.auth_mode == "single_token" and effective_auth_token is None
+    )
     _configure_stdio_utf8()
     try:
         if ns.as_json:
@@ -2128,16 +2244,32 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "port": bound_port,
                 "path": http_server.path,
                 "auth_enabled": http_server.require_auth,
+                "auth_mode": http_server.auth_mode,
+                "tls_enabled": http_server.tls_enabled,
             }
+            if auth_store is not None:
+                event_payload["users_count"] = len(auth_store.list_users())
+            if ns.rate_limit_rpm is not None:
+                event_payload["rate_limit_rpm"] = ns.rate_limit_rpm
             if auto_generated and http_server.auth_token:
                 event_payload["generated_auth_token"] = http_server.auth_token
             print(json.dumps(event_payload, ensure_ascii=False), flush=True)
         else:
-            auth_label = "enabled (Bearer)" if http_server.require_auth else "disabled (--no-auth)"
+            if http_server.auth_mode == "multi_user" and auth_store is not None:
+                auth_label = f"multi-user ({len(auth_store.list_users())} keys)"
+            elif http_server.require_auth:
+                auth_label = "enabled (Bearer)"
+            else:
+                auth_label = "disabled (--no-auth)"
             print(f"jlceda Streamable HTTP MCP listening at {bound_url}")
             print(f"  MCP Endpoint: {mcp_url}")
             print(f"  Health:       {bound_url}/health")
             print(f"  Auth:         {auth_label}")
+            print(f"  TLS:          {'enabled' if http_server.tls_enabled else 'disabled'}")
+            if ns.rate_limit_rpm is not None:
+                print(f"  Rate Limit:   {ns.rate_limit_rpm} req/min")
+            if ns.audit_log:
+                print(f"  Audit Log:    {ns.audit_log}")
             if auto_generated and http_server.auth_token:
                 print(
                     f"  Bearer Token: {http_server.auth_token} "

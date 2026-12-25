@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import signal
 import sys
 import tempfile
@@ -2019,6 +2020,13 @@ def cmd_serve(
         sys.stdout.flush()
 
 
+def _parse_csv_env_list(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    items = [part.strip() for part in raw.split(",") if part.strip()]
+    return items or None
+
+
 @app.command("mcp")
 def cmd_mcp(
     bridge_url: str = typer.Option(
@@ -2061,17 +2069,68 @@ def cmd_mcp(
         None,
         "--auth-token",
         envvar="JLCEDA_MCP_TOKEN",
-        help="Bearer token for --http mode (auto-generated if omitted unless --no-auth).",
+        help="Bearer token for --http mode (auto-generated if omitted unless --no-auth or --auth-config).",
+    ),
+    auth_config: Path | None = typer.Option(
+        None,
+        "--auth-config",
+        envvar="JLCEDA_MCP_USERS_FILE",
+        help="Path to multi-user hashed API key JSON config for --http mode (RBAC + workspace sandboxing).",
+    ),
+    init_users: Path | None = typer.Option(
+        None,
+        "--init-users",
+        help="Generate a bootstrap multi-user hashed API key JSON file (prints initial admin token once) and exit.",
     ),
     no_auth: bool = typer.Option(
         False,
         "--no-auth",
-        help="Disable Bearer authentication on loopback --http (rejected with --allow-remote).",
+        help="Disable Bearer authentication on loopback --http (rejected with --allow-remote or --auth-config).",
     ),
     allow_remote: bool = typer.Option(
         False,
         "--allow-remote",
         help="Allow binding --http to non-loopback host addresses (requires authentication).",
+    ),
+    allowed_origin: list[str] | None = typer.Option(
+        None,
+        "--allowed-origin",
+        help="Repeatable allowed HTTP(S) Origin for CORS/CSRF protection in --http mode (or JLCEDA_MCP_ALLOWED_ORIGINS CSV).",
+    ),
+    allowed_host: list[str] | None = typer.Option(
+        None,
+        "--allowed-host",
+        help="Repeatable allowed HTTP Host header pattern for DNS-rebinding defense (or JLCEDA_MCP_ALLOWED_HOSTS CSV).",
+    ),
+    rate_limit_rpm: int | None = typer.Option(
+        None,
+        "--rate-limit-rpm",
+        envvar="JLCEDA_MCP_RATE_LIMIT_RPM",
+        min=1,
+        help="Optional per-user (or per-IP) sliding-window request limit per minute for --http mode.",
+    ),
+    audit_log: Path | None = typer.Option(
+        None,
+        "--audit-log",
+        envvar="JLCEDA_MCP_AUDIT_LOG",
+        help="Optional JSONL audit log path for --http mode (never logs raw tokens or tool arguments).",
+    ),
+    tls_cert: Path | None = typer.Option(
+        None,
+        "--tls-cert",
+        envvar="JLCEDA_MCP_TLS_CERT",
+        help="Optional TLS certificate PEM file for native HTTPS in --http mode (requires --tls-key).",
+    ),
+    tls_key: Path | None = typer.Option(
+        None,
+        "--tls-key",
+        envvar="JLCEDA_MCP_TLS_KEY",
+        help="Optional TLS private key PEM file for native HTTPS in --http mode (requires --tls-cert).",
+    ),
+    trust_proxy_headers: bool = typer.Option(
+        False,
+        "--trust-proxy-headers",
+        help="Trust first valid IP in X-Forwarded-For for audit/rate-limit behind a reverse proxy.",
     ),
     custom_parts_file: Path | None = typer.Option(
         None,
@@ -2094,12 +2153,41 @@ def cmd_mcp(
     ),
 ) -> None:
     """Start the pure-Python standard MCP JSON-RPC 2.0 server over stdio or Streamable HTTP."""
+    from jlceda.mcp_auth import ApiKeyStore, init_users_config_file
     from jlceda.mcp_server import JlcEdaMcpServer
+
+    if init_users is not None:
+        try:
+            dest_path, key_id, raw_admin_token = init_users_config_file(init_users)
+        except JlcEdaError as exc:
+            _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+            raise typer.Exit(code=1) from exc
+        if as_json:
+            _emit_json(
+                {
+                    "event": "users_initialized",
+                    "path": str(dest_path.resolve()),
+                    "user_id": "admin",
+                    "key_id": key_id,
+                    "generated_admin_token": raw_admin_token,
+                }
+            )
+        else:
+            _console().print(f"[green]Initialized auth config[/green] -> {dest_path.resolve()}")
+            print(f"  User / Key ID: admin ({key_id})", flush=True)
+            print(
+                f"  Admin Token:   {raw_admin_token} "
+                "(shown once; only SHA-256 hash is stored in the config file)",
+                flush=True,
+            )
+        return
 
     if list_tools and print_config:
         raise typer.BadParameter("Choose either --list-tools or --print-config.")
     if no_auth and allow_remote:
         raise typer.BadParameter("Cannot combine --no-auth with --allow-remote.")
+    if no_auth and auth_config is not None:
+        raise typer.BadParameter("Cannot combine --no-auth with --auth-config.")
 
     try:
         server = JlcEdaMcpServer(
@@ -2134,18 +2222,45 @@ def cmd_mcp(
             raise typer.Exit(code=1)
         effective_auth_token = stripped_auth
 
+    if auth_config is not None and effective_auth_token is not None:
+        raise typer.BadParameter(
+            "Cannot combine --auth-config with --auth-token / JLCEDA_MCP_TOKEN."
+        )
+
+    effective_origins = (
+        allowed_origin
+        if allowed_origin is not None
+        else _parse_csv_env_list(os.environ.get("JLCEDA_MCP_ALLOWED_ORIGINS"))
+    )
+    effective_hosts = (
+        allowed_host
+        if allowed_host is not None
+        else _parse_csv_env_list(os.environ.get("JLCEDA_MCP_ALLOWED_HOSTS"))
+    )
+
     from jlceda.mcp_http import JlcEdaHttpMcpServer
 
     http_server: JlcEdaHttpMcpServer | None = None
+    auth_store: ApiKeyStore | None = None
     try:
+        if auth_config is not None:
+            auth_store = ApiKeyStore.from_json_file(auth_config)
         http_server = JlcEdaHttpMcpServer(
             server,
             host=host,
             port=port,
             path=path,
             auth_token=effective_auth_token,
+            auth_store=auth_store,
             require_auth=not no_auth,
             allow_remote=allow_remote,
+            allowed_origins=effective_origins,
+            allowed_hosts=effective_hosts,
+            rate_limit_rpm=rate_limit_rpm,
+            audit_log_path=audit_log,
+            tls_certfile=tls_cert,
+            tls_keyfile=tls_key,
+            trust_proxy_headers=trust_proxy_headers,
         )
         if print_config:
             _emit_json(
@@ -2173,7 +2288,9 @@ def cmd_mcp(
         _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
         raise typer.Exit(code=1) from exc
 
-    auto_generated = http_server.require_auth and effective_auth_token is None
+    auto_generated = (
+        http_server.auth_mode == "single_token" and effective_auth_token is None
+    )
     _configure_utf8_streams()
     try:
         if as_json:
@@ -2185,17 +2302,33 @@ def cmd_mcp(
                 "port": bound_port,
                 "path": http_server.path,
                 "auth_enabled": http_server.require_auth,
+                "auth_mode": http_server.auth_mode,
+                "tls_enabled": http_server.tls_enabled,
             }
+            if auth_store is not None:
+                payload["users_count"] = len(auth_store.list_users())
+            if rate_limit_rpm is not None:
+                payload["rate_limit_rpm"] = rate_limit_rpm
             if auto_generated and http_server.auth_token:
                 payload["generated_auth_token"] = http_server.auth_token
             print(json.dumps(payload, ensure_ascii=False), flush=True)
         else:
-            auth_label = "enabled (Bearer)" if http_server.require_auth else "disabled (--no-auth)"
+            if http_server.auth_mode == "multi_user" and auth_store is not None:
+                auth_label = f"multi-user ({len(auth_store.list_users())} keys)"
+            elif http_server.require_auth:
+                auth_label = "enabled (Bearer)"
+            else:
+                auth_label = "disabled (--no-auth)"
             console = _console()
             console.print(f"[green]jlceda Streamable HTTP MCP listening[/green] at {bound_url}")
             print(f"  MCP Endpoint: {mcp_url}", flush=True)
             print(f"  Health:       {bound_url}/health", flush=True)
             print(f"  Auth:         {auth_label}", flush=True)
+            print(f"  TLS:          {'enabled' if http_server.tls_enabled else 'disabled'}", flush=True)
+            if rate_limit_rpm is not None:
+                print(f"  Rate Limit:   {rate_limit_rpm} req/min", flush=True)
+            if audit_log is not None:
+                print(f"  Audit Log:    {audit_log}", flush=True)
             if auto_generated and http_server.auth_token:
                 print(
                     f"  Bearer Token: {http_server.auth_token} "

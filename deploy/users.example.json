@@ -1,0 +1,26 @@
+{
+  "version": 1,
+  "users": [
+    {
+      "user_id": "alice",
+      "key_id": "alice-example-2026",
+      "token_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "scopes": ["read", "design", "mfg"],
+      "workspace_root": "/data/workspaces/alice",
+      "expires_at": "2027-12-31T23:59:59Z",
+      "revoked": false,
+      "rate_limit_rpm": 60,
+      "description": "Placeholder entry — replace token_sha256 using jlceda mcp --init-users or hash_api_token()"
+    },
+    {
+      "user_id": "viewer",
+      "key_id": "viewer-example-2026",
+      "token_sha256": "1111111111111111111111111111111111111111111111111111111111111111",
+      "scopes": ["read"],
+      "workspace_root": "/data/workspaces/viewer",
+      "revoked": false,
+      "rate_limit_rpm": 30,
+      "description": "Read-only auditor / catalog lookup key"
+    }
+  ]
+}

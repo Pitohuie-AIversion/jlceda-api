@@ -2048,8 +2048,8 @@ def export_v3_symbol_doc(
         "docType": symbol_type,
     }
     _emit("META", "META", meta_out)
-    part_id = "part1"
-    _emit("PART", part_id, {"name": f"{orig_name}.1"})
+    part_id = f"{orig_name}.1"
+    _emit("PART", part_id, {"BBOX": [0, 0, 0, 0], "title": part_id})
 
     elem_idx = 1
 

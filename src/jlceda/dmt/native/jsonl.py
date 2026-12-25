@@ -141,7 +141,7 @@ def parse_v3_stream(text: str) -> list[dict[str, Any]]:
         line = raw_line.lstrip("\ufeff").strip() if line_no == 1 else raw_line.strip()
         if not line:
             continue
-        if line.endswith("|"):
+        if line.endswith("|") and "||" in line[:-1]:
             line = line[:-1].rstrip()
 
         sep_idx = line.find("||")
@@ -166,13 +166,16 @@ def parse_v3_stream(text: str) -> list[dict[str, Any]]:
                 details={"line": line_no},
             )
 
-        try:
-            inner = json.loads(inner_str, parse_constant=_reject_json_constant)
-        except json.JSONDecodeError as exc:
-            raise ValidationError(
-                f"Malformed inner JSON on V3 stream line {line_no}: {exc}",
-                details={"line": line_no},
-            ) from exc
+        if inner_str == "":
+            inner: Any = ""
+        else:
+            try:
+                inner = json.loads(inner_str, parse_constant=_reject_json_constant)
+            except json.JSONDecodeError as exc:
+                raise ValidationError(
+                    f"Malformed inner JSON on V3 stream line {line_no}: {exc}",
+                    details={"line": line_no},
+                ) from exc
 
         rec_type = outer.get("type")
         if not isinstance(rec_type, str) or not rec_type:

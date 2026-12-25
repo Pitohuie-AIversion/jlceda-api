@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import copy
+import hashlib
 import json
 import os
 import re
@@ -1117,10 +1118,17 @@ def _import_v3_docs(
             )
         )
 
-    raw_proj_uuid = str(project2_meta.get("uuid") or "")
-    proj_uuid = sanitize_uuid(raw_proj_uuid, prefix="proj") if raw_proj_uuid else require_uuid()
     clean_name = str(project2_meta.get("title") or project2_meta.get("name") or source_path.stem).strip() or "Untitled"
     description = str(project2_meta.get("description") or project2_meta.get("introduction") or "")
+    raw_proj_uuid = str(project2_meta.get("uuid") or "")
+    if raw_proj_uuid:
+        proj_uuid = sanitize_uuid(raw_proj_uuid, prefix="proj")
+    else:
+        proj_seed = (
+            f"v3:{clean_name}:{','.join(s.uuid for s in dmt_schematics)}:"
+            f"{','.join(b.uuid for b in dmt_boards)}:{len(v3_docs)}"
+        )
+        proj_uuid = sanitize_uuid(proj_seed, prefix="proj")
 
     exported_lib = lib_registry.export_library()
     dev_count, sym_count, fp_count = _count_library_items(exported_lib)
@@ -1773,6 +1781,78 @@ def _write_native_epro_v2(
     )
 
 
+_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
+_V3_DEFAULT_EDITOR_VERSION = "4.1.128"
+
+
+def _normalize_v3_hex32(raw_id: str) -> str:
+    """Return a 32-char lowercase hex UUID deterministically for V3 DOCHEADs."""
+    text = str(raw_id or "").strip()
+    lower = text.lower()
+    if _HEX32_RE.fullmatch(lower):
+        return lower
+    return hashlib.md5(text.encode("utf-8")).hexdigest()
+
+
+def _rewrite_v3_doc_uuids(v3_docs: list[dict[str, Any]], editor_version: str) -> None:
+    """Normalize non-CONFIG/non-FONT V3 doc UUIDs and references to 32-hex and stamp editVersion."""
+    uuid_map: dict[str, str] = {}
+    used_hex: set[str] = set()
+    for doc in v3_docs:
+        head = doc.get("doc_head")
+        if not isinstance(head, dict):
+            continue
+        head.setdefault("editVersion", editor_version)
+        dt = str(head.get("docType") or "")
+        if dt in ("CONFIG", "FONT"):
+            continue
+        raw_uuid = str(head.get("uuid") or "")
+        if not raw_uuid:
+            continue
+        if raw_uuid in uuid_map:
+            head["uuid"] = uuid_map[raw_uuid]
+            continue
+        candidate = _normalize_v3_hex32(raw_uuid)
+        salt = 2
+        while candidate in used_hex:
+            candidate = hashlib.md5(f"{raw_uuid}:{salt}".encode("utf-8")).hexdigest()
+            salt += 1
+        used_hex.add(candidate)
+        uuid_map[raw_uuid] = candidate
+        head["uuid"] = candidate
+
+    if not uuid_map:
+        return
+
+    ref_keys = ("defaultSheet", "board", "schematic", "Symbol", "Footprint", "Device")
+    for doc in v3_docs:
+        head = doc.get("doc_head")
+        dt = str(head.get("docType") or "") if isinstance(head, dict) else ""
+        for rec in doc.get("ordered_records", []):
+            if not isinstance(rec, dict):
+                continue
+            data = rec.get("data")
+            if not isinstance(data, dict):
+                continue
+            rec_type = rec.get("type")
+            if rec_type == "META":
+                for key in ref_keys:
+                    val = data.get(key)
+                    if isinstance(val, str) and val in uuid_map:
+                        data[key] = uuid_map[val]
+                attrs = data.get("attributes")
+                if isinstance(attrs, dict):
+                    for key in ("Symbol", "Footprint", "Device"):
+                        val = attrs.get(key)
+                        if isinstance(val, str) and val in uuid_map:
+                            attrs[key] = uuid_map[val]
+            elif rec_type == "ATTR" and dt in ("SCH_PAGE", "PCB"):
+                key = data.get("key")
+                val = data.get("value")
+                if key in ("Symbol", "Footprint", "Device") and isinstance(val, str) and val in uuid_map:
+                    data["value"] = uuid_map[val]
+
+
 def _write_native_epro2(
     project_info: DMT_ProjectInfo,
     target: Path,
@@ -2105,15 +2185,77 @@ def _write_native_epro2(
         if isinstance(native_meta.get("project2_meta"), dict)
         else {}
     )
+    saved_p2.pop("uuid", None)
+
+    raw_cbb = saved_p2.get("cbb_project", 0)
+    cbb_int = (
+        1
+        if (
+            raw_cbb is True
+            or raw_cbb == 1
+            or (isinstance(raw_cbb, str) and raw_cbb.strip().lower() in ("1", "true"))
+        )
+        else 0
+    )
+
+    raw_tags = saved_p2.get("custom_tags")
+    if raw_tags is None or (isinstance(raw_tags, str) and not raw_tags.strip()):
+        custom_tags_str = "[]"
+    elif isinstance(raw_tags, (list, tuple)):
+        custom_tags_str = json.dumps(
+            list(raw_tags),
+            ensure_ascii=False,
+            separators=(",", ":"),
+            allow_nan=False,
+        )
+    elif isinstance(raw_tags, str):
+        try:
+            parsed_tags = json.loads(raw_tags, parse_constant=_reject_json_constant)
+        except json.JSONDecodeError:
+            custom_tags_str = json.dumps(
+                [raw_tags],
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        else:
+            if isinstance(parsed_tags, list):
+                custom_tags_str = json.dumps(
+                    parsed_tags,
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+            else:
+                custom_tags_str = json.dumps(
+                    [raw_tags],
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                    allow_nan=False,
+                )
+    else:
+        custom_tags_str = (
+            "[]"
+            if not raw_tags
+            else json.dumps(
+                [str(raw_tags)],
+                ensure_ascii=False,
+                separators=(",", ":"),
+                allow_nan=False,
+            )
+        )
+
+    editor_version = str(saved_p2.get("editorVersion") or _V3_DEFAULT_EDITOR_VERSION)
+    _rewrite_v3_doc_uuids(v3_docs, editor_version)
+
     project2_json: dict[str, Any] = {
         **saved_p2,
-        "uuid": saved_p2.get("uuid") or project_info.uuid,
         "title": project_info.name,
-        "cbb_project": bool(saved_p2.get("cbb_project", False)),
-        "editorVersion": str(saved_p2.get("editorVersion") or "4.1.128"),
+        "cbb_project": cbb_int,
+        "editorVersion": editor_version,
         "introduction": str(saved_p2.get("introduction") or ""),
         "description": project_info.description or str(saved_p2.get("description") or ""),
-        "custom_tags": list(saved_p2.get("custom_tags") or []),
+        "custom_tags": custom_tags_str,
     }
 
     epru_filename = f"{_safe_filename_stem(project_info.name)}.epru"

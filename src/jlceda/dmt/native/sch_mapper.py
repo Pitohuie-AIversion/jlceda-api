@@ -26,7 +26,7 @@ from jlceda.dmt.native.models import (
     sch_to_mm,
     sch_y_to_mm,
 )
-from jlceda.lib.models import LIB_Device, LIB_Symbol, LIB_SymbolPin, PinElectricalType
+from jlceda.lib.models import LIB_Classification, LIB_Device, LIB_Symbol, LIB_SymbolPin, PinElectricalType
 from jlceda.lib.registry import LIB_LibrariesList
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.primitives import (
@@ -547,6 +547,82 @@ def _infer_flag_type(net_name: str, symbol: LIB_Symbol | None) -> str:
     ):
         return "GND"
     return "POWER"
+
+
+def _resolve_flag_lib_refs(
+    prim: SCH_PrimitiveNetFlag,
+    lib_registry: LIB_LibrariesList | None,
+    fmeta: dict[str, Any] | None,
+) -> tuple[str, str]:
+    """Resolve (symbol_uuid, device_uuid) for a component-form schematic net flag."""
+    sym_raw = str(fmeta.get("symbol_uuid_raw") or "").strip() if fmeta else ""
+    dev_raw = str(fmeta.get("device_uuid_raw") or "").strip() if fmeta else ""
+    if lib_registry is None:
+        return (sym_raw, dev_raw)
+
+    virtual_devs = [
+        dev
+        for dev in lib_registry.search(limit=10000)
+        if dev.is_virtual or dev.classification == LIB_Classification.POWER
+    ]
+
+    if sym_raw and not dev_raw:
+        sym_san = sanitize_uuid(sym_raw, prefix="sym")
+        for dev in virtual_devs:
+            if dev.symbol_uuid in (sym_raw, sym_san):
+                dev_raw = dev.uuid
+                break
+        return (sym_raw, dev_raw)
+
+    if sym_raw:
+        return (sym_raw, dev_raw)
+
+    if not virtual_devs:
+        return ("", dev_raw)
+
+    net_upper = prim.net_name.strip().upper()
+    is_gnd = prim.flag_type == "GND" or "GND" in net_upper or net_upper == "0"
+
+    # Pass 1: exact net name match on virtual device/symbol
+    for dev in virtual_devs:
+        dev_val = str(dev.attributes.get("value") or "").strip().upper()
+        if dev_val == net_upper:
+            return (dev.symbol_uuid, dev.uuid)
+        try:
+            sym = lib_registry.get_symbol(dev.symbol_uuid)
+        except NotFoundError:
+            continue
+        sym_net = str(sym.properties.get("Global Net Name") or "").strip().upper()
+        if sym_net == net_upper or any(
+            (p.net_override or "").strip().upper() == net_upper for p in sym.pins
+        ):
+            return (dev.symbol_uuid, dev.uuid)
+
+    # Pass 2: role fallback (GND vs POWER rail)
+    if is_gnd:
+        for dev in virtual_devs:
+            hay = f"{dev.name} {dev.attributes.get('value', '')}".upper()
+            if "GND" in hay or "GROUND" in hay:
+                return (dev.symbol_uuid, dev.uuid)
+    else:
+        power_candidates = [
+            dev
+            for dev in virtual_devs
+            if not any(tok in f"{dev.name} {dev.attributes.get('value', '')}".upper() for tok in ("GND", "GROUND"))
+        ]
+        preferred_tokens: tuple[str, ...] = ()
+        if "3V3" in net_upper or "3.3" in net_upper:
+            preferred_tokens = ("3V3", "3.3")
+        elif "5V" in net_upper:
+            preferred_tokens = ("5V",)
+        for tok in preferred_tokens:
+            for dev in power_candidates:
+                if tok in f"{dev.name} {dev.attributes.get('value', '')}".upper():
+                    return (dev.symbol_uuid, dev.uuid)
+        if power_candidates:
+            return (power_candidates[0].symbol_uuid, power_candidates[0].uuid)
+
+    return ("", dev_raw)
 
 
 def _infer_port_direction(attrs: dict[str, str], symbol: LIB_Symbol | None) -> str:
@@ -3392,7 +3468,6 @@ def export_v3_schematic_sheet(
     sheet_native_meta: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Export an `SCH_Document` to a V3 `SCH_PAGE` parsed document dict ready for `serialize_v3_stream`."""
-    _ = lib_registry
     meta = sheet_native_meta if isinstance(sheet_native_meta, dict) else {}
     src_y_down = bool(meta.get("v3_y_down", True)) if meta.get("v3_y_down") is not None else True
 
@@ -3704,7 +3779,12 @@ def export_v3_schematic_sheet(
                 z_index=z_counter,
             ),
         )
-        if isinstance(fmeta, dict) and fmeta.get("symbol_uuid_raw"):
+        flag_sym_raw, flag_dev_raw = _resolve_flag_lib_refs(
+            prim,
+            lib_registry,
+            fmeta if isinstance(fmeta, dict) else None,
+        )
+        if flag_sym_raw:
             z_counter += 1
             _emit(
                 "ATTR",
@@ -3712,7 +3792,7 @@ def export_v3_schematic_sheet(
                 _v3_make_attr_payload(
                     parent_id=raw_id,
                     key="Symbol",
-                    value=str(fmeta["symbol_uuid_raw"]),
+                    value=flag_sym_raw,
                     key_visible=False,
                     value_visible=False,
                     x=None,
@@ -3722,6 +3802,41 @@ def export_v3_schematic_sheet(
                     z_index=z_counter,
                 ),
             )
+        if flag_dev_raw:
+            z_counter += 1
+            _emit(
+                "ATTR",
+                _next_id("attr"),
+                _v3_make_attr_payload(
+                    parent_id=raw_id,
+                    key="Device",
+                    value=flag_dev_raw,
+                    key_visible=False,
+                    value_visible=False,
+                    x=None,
+                    y=None,
+                    rotation=0.0,
+                    y_down=y_down,
+                    z_index=z_counter,
+                ),
+            )
+        z_counter += 1
+        _emit(
+            "ATTR",
+            _next_id("attr"),
+            _v3_make_attr_payload(
+                parent_id=raw_id,
+                key="Name",
+                value=prim.net_name,
+                key_visible=False,
+                value_visible=False,
+                x=None,
+                y=None,
+                rotation=0.0,
+                y_down=y_down,
+                z_index=z_counter,
+            ),
+        )
 
     # 5. Export net ports
     port_meta_map: dict[str, Any] = meta.get("port_meta", {})
@@ -3802,6 +3917,24 @@ def export_v3_schematic_sheet(
                     parent_id=raw_id,
                     key="Symbol",
                     value=str(pmeta["symbol_uuid_raw"]),
+                    key_visible=False,
+                    value_visible=False,
+                    x=None,
+                    y=None,
+                    rotation=0.0,
+                    y_down=y_down,
+                    z_index=z_counter,
+                ),
+            )
+        if isinstance(pmeta, dict) and pmeta.get("device_uuid_raw"):
+            z_counter += 1
+            _emit(
+                "ATTR",
+                _next_id("attr"),
+                _v3_make_attr_payload(
+                    parent_id=raw_id,
+                    key="Device",
+                    value=str(pmeta["device_uuid_raw"]),
                     key_visible=False,
                     value_visible=False,
                     x=None,

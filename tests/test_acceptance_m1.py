@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import subprocess
 import zipfile
 from pathlib import Path
 
@@ -64,6 +65,31 @@ from jlceda.sys import (
     SYS_Storage,
     SYS_ToastMessage,
 )
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _make_dir_escape_link(target: Path, link_path: Path) -> None:
+    """Create a directory symlink, falling back to an NTFS junction on WinError 1314."""
+    try:
+        os.symlink(target, link_path, target_is_directory=True)
+        return
+    except OSError as exc:
+        if getattr(exc, "winerror", None) != 1314:
+            raise
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(link_path), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            return
+    pytest.skip("Directory symlink/junction creation not permitted in this terminal")
 
 
 # ---------------------------------------------------------------------------
@@ -188,7 +214,7 @@ def test_validation_invariants_and_safe_path(tmp_path: Path) -> None:
             resolve_safe_path(root, bad_rel)
 
     symlink_path = root / "escape_link"
-    os.symlink(outside, symlink_path, target_is_directory=True)
+    _make_dir_escape_link(outside, symlink_path)
     with pytest.raises(SecurityError):
         resolve_safe_path(root, "escape_link/secret.txt")
 
@@ -371,7 +397,7 @@ def test_sys_environment_and_file_manager_utf8_security_and_conflicts(tmp_path: 
     outside_dir = tmp_path / "outside_target"
     outside_dir.mkdir()
     (outside_dir / "secret.txt").write_text("secret", encoding="utf-8")
-    os.symlink(outside_dir, ws / "sym_escape", target_is_directory=True)
+    _make_dir_escape_link(outside_dir, ws / "sym_escape")
     with pytest.raises(SecurityError):
         fm.read_text("sym_escape/secret.txt")
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import shutil
 import sqlite3
 import stat
@@ -17,6 +18,14 @@ from jlceda.catalog import _scan_ast_stubs
 from jlceda.core.errors import NotFoundError, SecurityError, ValidationError
 from jlceda.core.geometry import Point2D, polygon_area, polygon_is_simple
 from jlceda.core.validation import require_uuid
+from jlceda.dmt import (
+    DMT_Project,
+    DMT_ProjectInfo,
+    convert_project,
+    inspect_archive,
+    read_native_project,
+    write_native_project,
+)
 from jlceda.dmt.native.jsonl import (
     detect_archive_format,
     parse_v2_jsonl,
@@ -74,6 +83,11 @@ QUICKSTART_EPRJ2 = SAMPLE_DIR / "示例工程_快速入门.eprj2"
 SHELL3D_EPRJ2 = SAMPLE_DIR / "示例工程_3D外壳设计.eprj2"
 FPC_EPRJ2 = SAMPLE_DIR / "示例工程_FPC补强设计.eprj2"
 COLORSILK_EPRJ2 = SAMPLE_DIR / "示例工程_彩色丝印设计.eprj2"
+SAMPLE_41128_EPRO2 = (
+    SAMPLE_DIR
+    / "示例工程_3D外壳设计_backup"
+    / "示例工程_3D外壳设计_2026-12-23-15-41.epro2"
+)
 
 
 # ---------------------------------------------------------------------------
@@ -427,6 +441,61 @@ def test_v3_stream_eventual_consistency_deletion_and_roundtrip() -> None:
         parse_v3_stream('{"type":"LINE"} {"missing":"delimiter"}')
     with pytest.raises(ValidationError):
         parse_v3_stream('{"type":"LINE","id":"e1","ticket":1}||{"x":NaN}|')
+
+
+def test_v3_stream_triple_pipe_tombstones_and_validation_errors() -> None:
+    stream = "\n".join(
+        [
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb1","client":"c1","updateTime":10,"version":"1"}|',
+            '{"type":"META","id":"META","ticket":2}||{"title":"Board3D"}|',
+            '{"type":"RULE","ticket":10,"id":"[\\"RULE\\",\\"SAFE\\",\\"Common\\"]"}||{"clearance":10}|',
+            '{"type":"RULE_SELECTOR","ticket":11,"id":"rs1"}||{"rule":"Common"}|',
+            '{"type":"FOOTPRINT_NET","ticket":12,"id":"fn1"}||{"net":"GND"}|',
+            '{"type":"LINE","ticket":13,"id":"l_keep"}||{"startX":0,"startY":0,"endX":10,"endY":0}|',
+            # Real 4.1.128 empty-payload deletion tombstones ending in `|||`
+            '{"type":"RULE","ticket":20,"id":"[\\"RULE\\",\\"SAFE\\",\\"Common\\"]","firstTicket":10}|||',
+            '{"type":"RULE_SELECTOR","ticket":21,"id":"rs1"}|||',
+            '{"type":"FOOTPRINT_NET","ticket":22,"id":"fn1"}|||',
+            # Two-pipe empty payload without third pipe (`outer||`) must parse identically
+            '{"type":"LINE","ticket":23,"id":"l_two_pipe"}||{"startX":1,"startY":1,"endX":2,"endY":2}|',
+            '{"type":"LINE","ticket":24,"id":"l_two_pipe"}||',
+            # Revive via strictly newer ticket after `|||` tombstone
+            '{"type":"RULE","ticket":25,"id":"[\\"RULE\\",\\"REVIVED\\"]"}|||',
+            '{"type":"RULE","ticket":26,"id":"[\\"RULE\\",\\"REVIVED\\"]"}||{"clearance":12}|',
+            # Older ticket must NOT resurrect `|||` deleted record
+            '{"type":"RULE_SELECTOR","ticket":15,"id":"rs1"}||{"rule":"Stale"}|',
+            # Document deleted via DELETE_DOC|||
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym_del1","client":"c1","updateTime":10,"version":"1"}|',
+            '{"type":"META","id":"META","ticket":2}||{"title":"DelSym1"}|',
+            '{"type":"DELETE_DOC","ticket":3}|||',
+            # Document deleted via DELETE_DOC|| (without third pipe)
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym_del2","client":"c1","updateTime":10,"version":"1"}|',
+            '{"type":"META","id":"META","ticket":2}||{"title":"DelSym2"}|',
+            '{"type":"DELETE_DOC","ticket":3}||',
+        ]
+    )
+    docs = parse_v3_stream(stream)
+    assert len(docs) == 1
+    doc = docs[0]
+    assert doc["doc_head"]["uuid"] == "pcb1"
+    assert ("RULE", '["RULE","SAFE","Common"]') not in doc["records"]
+    assert ("RULE_SELECTOR", "rs1") not in doc["records"]
+    assert ("FOOTPRINT_NET", "fn1") not in doc["records"]
+    assert ("LINE", "l_two_pipe") not in doc["records"]
+    assert ("LINE", "l_keep") in doc["records"]
+    assert doc["records"][("RULE", '["RULE","REVIVED"]')]["clearance"] == 12
+
+    # DOCHEAD||| and DOCTYPE||| must still fail validation
+    with pytest.raises(ValidationError):
+        parse_v3_stream('{"type":"DOCHEAD","ticket":1}|||')
+    with pytest.raises(ValidationError):
+        parse_v3_stream('{"type":"DOCTYPE","ticket":1}|||')
+
+    # Lines lacking `||` (including single trailing `|`) must still fail validation
+    with pytest.raises(ValidationError):
+        parse_v3_stream('{"type":"LINE","ticket":1}|')
+    with pytest.raises(ValidationError):
+        parse_v3_stream('{"type":"LINE","ticket":1}')
 
 
 def test_detect_archive_format_all_five_formats_and_errors(tmp_path: Path) -> None:
@@ -1072,3 +1141,349 @@ def test_real_fpc_and_colorsilk_eprj2_load_cleanly(tmp_path: Path) -> None:
         )
         v2_out = export_v2_library(registry, meta)
         assert len(v2_out["devices"]) == len(bundle["devices"])
+
+
+# ---------------------------------------------------------------------------
+# 7. EasyEDA Pro 4.1.128 project2.json compatibility & real .epro2 sample
+# ---------------------------------------------------------------------------
+
+
+def _make_minimal_project(
+    name: str = "CompatProj",
+    *,
+    description: str = "",
+    project2_meta: dict[str, object] | None = None,
+) -> DMT_ProjectInfo:
+    dmt = DMT_Project()
+    info = dmt.create_project(name, description=description)
+    sch = dmt.create_schematic("MainSch")
+    dmt.create_board("MainPCB", schematic_uuid=sch.uuid)
+    if project2_meta is not None:
+        info.native_metadata = {"project2_meta": dict(project2_meta)}
+    return info
+
+
+@pytest.mark.parametrize(
+    ("raw_cbb", "expected_cbb"),
+    [
+        (None, 0),
+        (0, 0),
+        (1, 1),
+        (False, 0),
+        (True, 1),
+        ("0", 0),
+        ("1", 1),
+        ("true", 1),
+        ("TRUE", 1),
+        ("false", 0),
+    ],
+)
+def test_write_native_epro2_project2_cbb_project_and_no_uuid(
+    tmp_path: Path, raw_cbb: object, expected_cbb: int
+) -> None:
+    meta: dict[str, object] = {"uuid": "legacy-top-uuid-must-be-omitted"}
+    if raw_cbb is not None:
+        meta["cbb_project"] = raw_cbb
+    info = _make_minimal_project("CbbCompat", project2_meta=meta)
+    out = tmp_path / "cbb_compat.epro2"
+    write_native_project(info, out, target_format=ArchiveFormat.NATIVE_EPRO2)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        p2 = json.loads(zf.read("project2.json").decode("utf-8"))
+
+    assert "uuid" not in p2
+    assert type(p2["cbb_project"]) is int
+    assert p2["cbb_project"] == expected_cbb
+    assert p2["custom_tags"] == "[]"
+
+
+@pytest.mark.parametrize(
+    ("raw_tags", "expected_tags_str"),
+    [
+        (None, "[]"),
+        ("", "[]"),
+        ("   ", "[]"),
+        ("[]", "[]"),
+        ([], "[]"),
+        (["tag1"], '["tag1"]'),
+        ('["tag1", "tag2"]', '["tag1","tag2"]'),
+        ("plain-tag", '["plain-tag"]'),
+        ("{not-valid-json", '["{not-valid-json"]'),
+    ],
+)
+def test_write_native_epro2_project2_custom_tags_normalization(
+    tmp_path: Path, raw_tags: object, expected_tags_str: str
+) -> None:
+    meta: dict[str, object] = {}
+    if raw_tags is not None:
+        meta["custom_tags"] = raw_tags
+    info = _make_minimal_project("TagsCompat", project2_meta=meta)
+    out = tmp_path / "tags_compat.epro2"
+    write_native_project(info, out, target_format=ArchiveFormat.NATIVE_EPRO2)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        p2 = json.loads(zf.read("project2.json").decode("utf-8"))
+
+    assert "uuid" not in p2
+    assert isinstance(p2["custom_tags"], str)
+    assert p2["custom_tags"] == expected_tags_str
+    parsed = json.loads(p2["custom_tags"])
+    assert isinstance(parsed, list)
+
+
+def test_roundtrip_41128_and_legacy_epro2_archives(tmp_path: Path) -> None:
+    epru_41128 = "\n".join(
+        [
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"CONFIG","uuid":"CONFIG","client":"c1","updateTime":1,"version":"1"}|',
+            '{"type":"CONFIG","id":"DEFAULT","ticket":2}||{"title":"Proj41128"}|',
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb1","client":"c1","updateTime":1,"version":"1"}|',
+            '{"type":"META","id":"META","ticket":2}||{"board":"brd1","title":"MainPCB"}|',
+            '{"type":"RULE","id":"[\\"RULE\\",\\"SAFE\\",\\"Common\\"]","ticket":3}||{"clearance":10}|',
+            '{"type":"RULE","id":"[\\"RULE\\",\\"SAFE\\",\\"Common\\"]","ticket":4}||',
+            '{"type":"FOOTPRINT_NET","id":"fn1","ticket":5}|||',
+        ]
+    ) + "\n"
+
+    # 1. 4.1.128 format: cbb_project=0, custom_tags="[]", no top-level uuid
+    src_41128 = tmp_path / "src_41128.epro2"
+    with zipfile.ZipFile(src_41128, "w") as zf:
+        zf.writestr(
+            "project2.json",
+            json.dumps(
+                {
+                    "title": "Proj41128",
+                    "cbb_project": 0,
+                    "editorVersion": "4.1.128",
+                    "introduction": "",
+                    "description": "v41128",
+                    "custom_tags": "[]",
+                },
+                ensure_ascii=False,
+            ),
+        )
+        zf.writestr("Proj41128.epru", epru_41128)
+
+    # 2. Legacy format: cbb_project=False, custom_tags=[], top-level uuid
+    src_legacy = tmp_path / "src_legacy.epro2"
+    with zipfile.ZipFile(src_legacy, "w") as zf:
+        zf.writestr(
+            "project2.json",
+            json.dumps(
+                {
+                    "uuid": "legacy-project-uuid",
+                    "title": "ProjLegacy",
+                    "cbb_project": False,
+                    "editorVersion": "2.2.0",
+                    "introduction": "",
+                    "description": "legacy",
+                    "custom_tags": ["demo"],
+                },
+                ensure_ascii=False,
+            ),
+        )
+        zf.writestr("ProjLegacy.epru", epru_41128)
+
+    for src_path, expected_tags in [
+        (src_41128, "[]"),
+        (src_legacy, '["demo"]'),
+    ]:
+        proj, report = read_native_project(src_path)
+        proj_second, _ = read_native_project(src_path)
+        ins_first = inspect_archive(src_path)
+        ins_second = inspect_archive(src_path)
+        assert report.source_format == ArchiveFormat.NATIVE_EPRO2
+        assert proj.uuid
+        assert proj.uuid == proj_second.uuid == ins_first["uuid"] == ins_second["uuid"]
+
+        rt_path = tmp_path / f"rt_{src_path.name}"
+        write_native_project(proj, rt_path, target_format=ArchiveFormat.NATIVE_EPRO2)
+        with zipfile.ZipFile(rt_path, "r") as zf:
+            p2 = json.loads(zf.read("project2.json").decode("utf-8"))
+        assert "uuid" not in p2
+        assert type(p2["cbb_project"]) is int
+        assert p2["cbb_project"] == 0
+        assert p2["custom_tags"] == expected_tags
+
+        reloaded, _ = read_native_project(rt_path)
+        reloaded_again, _ = read_native_project(rt_path)
+        assert reloaded.name == proj.name
+        assert reloaded.uuid
+        assert reloaded.uuid == reloaded_again.uuid == inspect_archive(rt_path)["uuid"]
+
+
+@pytest.mark.skipif(
+    not SAMPLE_41128_EPRO2.exists(),
+    reason="Real EasyEDA Pro 4.1.128 .epro2 sample not present",
+)
+def test_real_41128_epro2_sample_parse_roundtrip_and_zero_sidecars(tmp_path: Path) -> None:
+    def _sidecar_files() -> set[Path]:
+        found: set[Path] = set()
+        for pat in ("*-shm", "*-wal", "*-journal"):
+            found.update(SAMPLE_DIR.rglob(pat))
+        return found
+
+    before_sidecars = _sidecar_files()
+
+    assert detect_archive_format(SAMPLE_41128_EPRO2) == ArchiveFormat.NATIVE_EPRO2
+    with zipfile.ZipFile(SAMPLE_41128_EPRO2, "r") as zf:
+        epru_names = [n for n in zf.namelist() if n.endswith(".epru")]
+        assert len(epru_names) == 1
+        epru_text = zf.read(epru_names[0]).decode("utf-8")
+
+    lines = epru_text.splitlines()
+    assert len(lines) == 21855
+    assert sum(1 for ln in lines if ln.endswith("|||")) == 34
+
+    parsed_docs = parse_v3_stream(epru_text)
+    assert len(parsed_docs) >= 210
+    doc_types = [str(d["doc_head"].get("docType", "")) for d in parsed_docs]
+    assert doc_types.count("DEVICE") == 85
+    assert doc_types.count("SYMBOL") == 80
+    assert doc_types.count("FOOTPRINT") == 46
+    assert doc_types.count("PCB") == 2
+
+    proj, report = read_native_project(SAMPLE_41128_EPRO2)
+    assert report.source_format == ArchiveFormat.NATIVE_EPRO2
+    assert proj.name == "示例工程_3D外壳设计"
+    assert report.device_count == 85
+    assert report.symbol_count >= 80
+    assert report.footprint_count == 46
+    assert report.board_count == 2
+
+    # Roundtrip writeout preserves 4.1.128 project2.json schema
+    rt_out = tmp_path / "rt_3d_shell.epro2"
+    write_native_project(proj, rt_out, target_format=ArchiveFormat.NATIVE_EPRO2)
+    with zipfile.ZipFile(rt_out, "r") as zf:
+        p2 = json.loads(zf.read("project2.json").decode("utf-8"))
+        rt_epru = zf.read(next(n for n in zf.namelist() if n.endswith(".epru"))).decode("utf-8")
+    assert "uuid" not in p2
+    assert type(p2["cbb_project"]) is int
+    assert p2["cbb_project"] == 0
+    assert p2["custom_tags"] == "[]"
+
+    rt_docs = parse_v3_stream(rt_epru)
+    hex32 = re.compile(r"^[0-9a-f]{32}$")
+    for doc in rt_docs:
+        head = doc["doc_head"]
+        assert head.get("editVersion")
+        if head.get("docType") not in ("CONFIG", "FONT"):
+            uid = str(head.get("uuid", ""))
+            assert hex32.fullmatch(uid), f"Expected 32-hex UUID for {head.get('docType')}, got {uid!r}"
+
+    after_sidecars = _sidecar_files()
+    assert after_sidecars == before_sidecars
+    assert len(after_sidecars) == 0
+
+
+def test_write_native_epro2_normalizes_uuids_edit_version_and_symbol_part(tmp_path: Path) -> None:
+    from jlceda.dmt.project import DMT_Project
+    from jlceda.lib.registry import LIB_LibrariesList
+
+    dmt = DMT_Project()
+    info = dmt.create_project("StdUuidCheck")
+    sch = dmt.create_schematic("Main")
+    dmt.create_board("MainPCB", schematic_uuid=sch.uuid)
+    lib = LIB_LibrariesList(include_standard_parts=True)
+    info.libraries = lib.export_library()
+
+    out = tmp_path / "std_uuid_check.epro2"
+    write_native_project(info, out, target_format=ArchiveFormat.NATIVE_EPRO2)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        epru = zf.read(next(n for n in zf.namelist() if n.endswith(".epru"))).decode("utf-8")
+    docs = parse_v3_stream(epru)
+    hex32 = re.compile(r"^[0-9a-f]{32}$")
+    sym_part_checked = 0
+    for doc in docs:
+        head = doc["doc_head"]
+        dt = str(head.get("docType", ""))
+        assert head.get("editVersion") == "4.1.128"
+        if dt not in ("CONFIG", "FONT"):
+            uid = str(head.get("uuid", ""))
+            assert hex32.fullmatch(uid), f"Non-32-hex UUID for {dt}: {uid!r}"
+        if dt == "SYMBOL":
+            part_recs = [r for r in doc["ordered_records"] if r["type"] == "PART"]
+            assert part_recs
+            assert part_recs[0]["id"].endswith(".1")
+            assert part_recs[0]["id"] != "part1"
+            assert "title" in part_recs[0]["data"] and "BBOX" in part_recs[0]["data"]
+            sym_part_checked += 1
+    assert sym_part_checked > 0
+
+    reloaded, report = read_native_project(out)
+    assert report.source_format == ArchiveFormat.NATIVE_EPRO2
+    assert reloaded.name == "StdUuidCheck"
+
+
+def test_write_native_epro2_sch_net_flags_have_valid_symbol_and_device_refs(tmp_path: Path) -> None:
+    from jlceda.eda import EdaAPI
+
+    api = EdaAPI(workspace_root=tmp_path)
+    info = api.dmt_Project.create_project("FlagRefCheck")
+    sch = api.dmt_Project.create_schematic("Main")
+    brd = api.dmt_Project.create_board("MainPCB", schematic_uuid=sch.uuid)
+    api.bind_schematic(sch.pages[0].uuid)
+
+    lib = api.lib_LibrariesList
+    doc = api.sch_Document
+    r_dev = lib.standard_part_for_value("R_0603", "1k")
+    d_dev = lib.get_device("LED_0603")
+    r1 = doc.place_device(r_dev, lib.get_symbol(r_dev.symbol_uuid), "R1", x=0.0, y=0.0, value="1k")
+    d1 = doc.place_device(d_dev, lib.get_symbol(d_dev.symbol_uuid), "D1", x=30.0, y=0.0)
+    doc.create_wire([r1.world_pin_position("2"), d1.world_pin_position("1")], net_name="LED_DRIVE")
+    doc.create_net_flag("VCC_3V3", *r1.world_pin_position("1").to_tuple(), flag_type="POWER")
+    doc.create_net_flag("GND", *d1.world_pin_position("2").to_tuple(), flag_type="GND")
+    doc.create_net_flag("VCC_1V8", 15.0, 20.0, flag_type="POWER")
+
+    api.bind_board(brd.uuid)
+    api.pcb_Document.set_board_outline([(0, 0), (40, 0), (40, 30), (0, 30)], auto_close=True)
+    api.sync_schematic_to_pcb(auto_place_missing=True)
+    api.sync_active_to_project()
+
+    out = tmp_path / "flag_ref_check.epro2"
+    write_native_project(info, out, target_format=ArchiveFormat.NATIVE_EPRO2)
+
+    with zipfile.ZipFile(out, "r") as zf:
+        epru = zf.read(next(n for n in zf.namelist() if n.endswith(".epru"))).decode("utf-8")
+    docs = parse_v3_stream(epru)
+    sym_uuids = {d["doc_head"]["uuid"] for d in docs if d["doc_head"].get("docType") == "SYMBOL"}
+    dev_meta_by_uuid = {
+        d["doc_head"]["uuid"]: next(
+            r["data"] for r in d["ordered_records"] if r["type"] == "META"
+        )
+        for d in docs
+        if d["doc_head"].get("docType") == "DEVICE"
+    }
+    sch_page = next(d for d in docs if d["doc_head"].get("docType") == "SCH_PAGE")
+    attrs_by_parent: dict[str, dict[str, str]] = {}
+    for rec in sch_page["ordered_records"]:
+        if rec["type"] == "ATTR":
+            pid = str(rec["data"].get("parentId", ""))
+            attrs_by_parent.setdefault(pid, {})[str(rec["data"]["key"])] = str(rec["data"]["value"])
+
+    components = [r for r in sch_page["ordered_records"] if r["type"] == "COMPONENT"]
+    assert len(components) == 5
+    flag_nets: dict[str, dict[str, str]] = {}
+    for comp in components:
+        cid = comp["id"]
+        attrs = attrs_by_parent.get(cid, {})
+        sym_ref = attrs.get("Symbol", "")
+        dev_ref = attrs.get("Device", "")
+        assert sym_ref in sym_uuids, f"Component {cid} has missing/dangling Symbol attr: {sym_ref!r}"
+        assert dev_ref in dev_meta_by_uuid, f"Component {cid} has missing/dangling Device attr: {dev_ref!r}"
+        assert dev_meta_by_uuid[dev_ref]["attributes"]["Symbol"] == sym_ref
+        if "Global Net Name" in attrs:
+            flag_nets[attrs["Global Net Name"]] = attrs
+
+    assert set(flag_nets) == {"VCC_3V3", "GND", "VCC_1V8"}
+    for net_name, attrs in flag_nets.items():
+        assert attrs.get("Name") == net_name
+
+    # Round-trip re-import keeps all flags classified as SCH_PrimitiveNetFlag
+    reloaded, _ = read_native_project(out)
+    from jlceda.sch.document import SCH_Document
+
+    rt_doc = SCH_Document.from_dict(reloaded.schematics[0].pages[0].document_data)
+    assert len(rt_doc.list_primitives("component")) == 2
+    rt_flags = {f.net_name: f.flag_type for f in rt_doc.list_primitives("net_flag")}
+    assert rt_flags == {"VCC_3V3": "POWER", "GND": "GND", "VCC_1V8": "POWER"}

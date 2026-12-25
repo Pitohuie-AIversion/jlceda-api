@@ -577,7 +577,14 @@ export function createBridgeRuntime(
   };
 }
 
-const defaultRuntime = createBridgeRuntime();
+const GLOBAL_RUNTIME_KEY = "__jlcedaBridgeRuntime_v015__";
+const globalHolder = globalThis as Record<string, unknown>;
+const existingRuntime = globalHolder[GLOBAL_RUNTIME_KEY] as BridgeRuntime | undefined;
+const defaultRuntime: BridgeRuntime =
+  existingRuntime && typeof existingRuntime.showBridgeStatus === "function"
+    ? existingRuntime
+    : createBridgeRuntime();
+globalHolder[GLOBAL_RUNTIME_KEY] = defaultRuntime;
 
 export const activate = defaultRuntime.activate;
 export const pingBridge = defaultRuntime.pingBridge;

@@ -22,14 +22,21 @@ def main() -> None:
     resistor = lib.standard_part_for_value("R_0603", "1k")
     led = lib.get_device("LED_0603")
     r1 = doc.place_device(
-        resistor, lib.get_symbol(resistor.symbol_uuid), "R1", x=0, y=0, value="1k"
+        resistor, lib.get_symbol(resistor.symbol_uuid), "R1", x=0.0, y=0.0, value="1k"
     )
-    d1 = doc.place_device(led, lib.get_symbol(led.symbol_uuid), "D1", x=30, y=0)
+    # 器件坐标与电源/地引出线对齐 2.54 mm (100 mil) 原理图格点，避免与引脚端点直接重叠。
+    d1 = doc.place_device(led, lib.get_symbol(led.symbol_uuid), "D1", x=30.48, y=0.0)
+    r1_p1 = r1.world_pin_position("1")
+    d1_p2 = d1.world_pin_position("2")
+    vcc_pos = (round(r1_p1.x - 5.08, 4), r1_p1.y)
+    gnd_pos = (round(d1_p2.x + 5.08, 4), d1_p2.y)
     doc.create_wire(
         [r1.world_pin_position("2"), d1.world_pin_position("1")], net_name="LED_DRIVE"
     )
-    doc.create_net_flag("VCC_3V3", *r1.world_pin_position("1").to_tuple(), flag_type="POWER")
-    doc.create_net_flag("GND", *d1.world_pin_position("2").to_tuple(), flag_type="GND")
+    doc.create_wire([r1_p1, vcc_pos], net_name="VCC_3V3")
+    doc.create_wire([d1_p2, gnd_pos], net_name="GND")
+    doc.create_net_flag("VCC_3V3", *vcc_pos, flag_type="POWER")
+    doc.create_net_flag("GND", *gnd_pos, flag_type="GND")
     api.sch_DRC.check(doc, lib_registry=lib, raise_on_error=True)
 
     api.bind_board(board.uuid)

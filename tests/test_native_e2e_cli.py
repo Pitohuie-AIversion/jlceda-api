@@ -45,6 +45,11 @@ FPC_EPRJ2 = SAMPLE_DIR / "示例工程_FPC补强设计.eprj2"
 COLORSILK_EPRJ2 = SAMPLE_DIR / "示例工程_彩色丝印设计.eprj2"
 PANELPRINT_EPRJ2 = SAMPLE_DIR / "示例工程_面板打印设计.eprj2"
 SHELL3D_EPRJ2 = SAMPLE_DIR / "示例工程_3D外壳设计.eprj2"
+SAMPLE_41128_EPRO2 = (
+    SAMPLE_DIR
+    / "示例工程_3D外壳设计_backup"
+    / "示例工程_3D外壳设计_2026-12-23-15-41.epro2"
+)
 
 
 def _build_sample_jlceda_project(workspace: Path, filename: str = "sample.epro") -> tuple[EdaAPI, Path]:
@@ -852,4 +857,115 @@ def test_real_panelprint_sync_save_and_convert_with_sot23_collision(tmp_path: Pa
     reloaded_v3, _ = read_native_project(out_epro2)
     reloaded_v2, _ = read_native_project(out_v2)
     assert reloaded_v3.name == reloaded_v2.name
+
+
+# ---------------------------------------------------------------------------
+# 8. EasyEDA Pro 4.1.128 CLI inspect/convert tombstones & project2.json compat
+# ---------------------------------------------------------------------------
+
+
+def test_cli_inspect_and_convert_triple_pipe_epro2_and_project2_compat(tmp_path: Path) -> None:
+    # 1. Synthetic 4.1.128 .epro2 with ||| tombstones across RULE, RULE_SELECTOR, FOOTPRINT_NET, DELETE_DOC
+    epru_text = "\n".join(
+        [
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"CONFIG","uuid":"CONFIG","client":"c1","updateTime":1,"version":"1"}|',
+            '{"type":"CONFIG","id":"DEFAULT","ticket":2}||{"title":"Synth41128"}|',
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"BOARD","uuid":"brd1","client":"c1","updateTime":1,"version":"1"}|',
+            '{"type":"META","id":"META","ticket":2}||{"title":"MainBoard","zIndex":1}|',
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"PCB","uuid":"pcb1","client":"c1","updateTime":1,"version":"1"}|',
+            '{"type":"META","id":"META","ticket":2}||{"board":"brd1","title":"MainPCB"}|',
+            '{"type":"BOARD","id":"BOARD","ticket":3}||{"path":[["R",0,0,1000,1000,0,0]]}|',
+            '{"type":"RULE","id":"[\\"RULE\\",\\"SAFE\\",\\"Common\\"]","ticket":4}||{"clearance":10}|',
+            '{"type":"RULE","id":"[\\"RULE\\",\\"SAFE\\",\\"Common\\"]","ticket":5,"firstTicket":4}|||',
+            '{"type":"RULE_SELECTOR","id":"rs1","ticket":6}|||',
+            '{"type":"FOOTPRINT_NET","id":"fn1","ticket":7}|||',
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"SYMBOL","uuid":"sym_deleted","client":"c1","updateTime":1,"version":"1"}|',
+            '{"type":"META","id":"META","ticket":2}||{"title":"GoneSym"}|',
+            '{"type":"DELETE_DOC","ticket":3}|||',
+        ]
+    ) + "\n"
+
+    src_epro2 = tmp_path / "synth_41128.epro2"
+    with zipfile.ZipFile(src_epro2, "w") as zf:
+        zf.writestr(
+            "project2.json",
+            json.dumps(
+                {
+                    "title": "Synth41128",
+                    "cbb_project": 0,
+                    "editorVersion": "4.1.128",
+                    "introduction": "",
+                    "description": "Synthetic 4.1.128 archive",
+                    "custom_tags": "[]",
+                },
+                ensure_ascii=False,
+            ),
+        )
+        zf.writestr("Synth41128.epru", epru_text)
+
+    res_ins = runner.invoke(app, ["inspect", str(src_epro2), "--json"])
+    assert res_ins.exit_code == 0, res_ins.output
+    ins = json.loads(res_ins.stdout)
+    assert ins["format"] == ArchiveFormat.NATIVE_EPRO2.value
+    assert ins["name"] == "Synth41128"
+    assert ins["board_count"] == 1
+
+    # Convert synthetic 4.1.128 .epro2 -> .epro2 and verify 4.1.128 project2.json schema
+    out_epro2 = tmp_path / "out_41128.epro2"
+    res_conv = runner.invoke(app, ["convert", str(src_epro2), str(out_epro2), "--format", "epro2", "--json"])
+    assert res_conv.exit_code == 0, res_conv.output
+    with zipfile.ZipFile(out_epro2, "r") as zf:
+        p2 = json.loads(zf.read("project2.json").decode("utf-8"))
+    assert "uuid" not in p2
+    assert type(p2["cbb_project"]) is int
+    assert p2["cbb_project"] == 0
+    assert p2["custom_tags"] == "[]"
+
+    # Convert fresh jlceda .epro -> .epro2 via CLI and verify 4.1.128 project2.json schema
+    _, jlc_epro = _build_sample_jlceda_project(tmp_path, "fresh_for_41128.epro")
+    fresh_epro2 = tmp_path / "fresh_to_41128.epro2"
+    res_fresh = runner.invoke(app, ["convert", str(jlc_epro), str(fresh_epro2), "--format", "epro2", "--json"])
+    assert res_fresh.exit_code == 0, res_fresh.output
+    with zipfile.ZipFile(fresh_epro2, "r") as zf:
+        p2_fresh = json.loads(zf.read("project2.json").decode("utf-8"))
+    assert "uuid" not in p2_fresh
+    assert type(p2_fresh["cbb_project"]) is int
+    assert p2_fresh["cbb_project"] == 0
+    assert p2_fresh["custom_tags"] == "[]"
+
+
+@pytest.mark.skipif(
+    not SAMPLE_41128_EPRO2.exists(),
+    reason="Real EasyEDA Pro 4.1.128 .epro2 sample not present",
+)
+def test_cli_inspect_and_convert_real_41128_epro2_zero_sidecars(tmp_path: Path) -> None:
+    def _sidecar_files() -> set[Path]:
+        found: set[Path] = set()
+        for pat in ("*-shm", "*-wal", "*-journal"):
+            found.update(SAMPLE_DIR.rglob(pat))
+        return found
+
+    before_sidecars = _sidecar_files()
+
+    res_ins = runner.invoke(app, ["inspect", str(SAMPLE_41128_EPRO2), "--json"])
+    assert res_ins.exit_code == 0, res_ins.output
+    ins = json.loads(res_ins.stdout)
+    assert ins["format"] == ArchiveFormat.NATIVE_EPRO2.value
+    assert ins["name"] == "示例工程_3D外壳设计"
+    assert ins["board_count"] == 2
+    assert ins["library_devices"] >= 85
+
+    out_epro2 = tmp_path / "real_3d_roundtrip.epro2"
+    res_conv = runner.invoke(app, ["convert", str(SAMPLE_41128_EPRO2), str(out_epro2), "--format", "epro2", "--json"])
+    assert res_conv.exit_code == 0, res_conv.output
+    with zipfile.ZipFile(out_epro2, "r") as zf:
+        p2 = json.loads(zf.read("project2.json").decode("utf-8"))
+    assert "uuid" not in p2
+    assert type(p2["cbb_project"]) is int
+    assert p2["cbb_project"] == 0
+    assert p2["custom_tags"] == "[]"
+
+    after_sidecars = _sidecar_files()
+    assert after_sidecars == before_sidecars
+    assert len(after_sidecars) == 0
 

@@ -1,8 +1,8 @@
 # 嘉立创EDA (`jlceda`) Core Design Interface Catalog
 
-Total declared interfaces: **213**
+Total declared interfaces: **215**
 
-## Unified Facade (`eda`) (14 interfaces)
+## Unified Facade (`eda`) (15 interfaces)
 
 | Interface ID | Class | Method | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -11,6 +11,7 @@ Total declared interfaces: **213**
 | `eda.EdaAPI.bind_schematic` | `EdaAPI` | `bind_schematic` | `(self, page_uuid: str) -> SCH_Document` | Flush any previously bound schematic page and bind page_uuid to sch_Document. |
 | `eda.EdaAPI.catalog` | `EdaAPI` | `catalog` | `(self, domain: str \| None = None) -> list[CatalogEntry]` | Return interface catalog entries, optionally filtered by domain. |
 | `eda.EdaAPI.export_board_step` | `EdaAPI` | `export_board_step` | `(self, options: StepExportOptions \| None = None) -> tuple[str, StepExportReport]` | Export the active PCB document to ISO-10303-21 STEP AP214 3D geometry. |
+| `eda.EdaAPI.export_board_viewer` | `EdaAPI` | `export_board_viewer` | `(self, options: BoardViewerOptions \| None = None) -> tuple[str, BoardViewerSummary]` | Export the active PCB document to a self-contained interactive HTML5 2D viewer. |
 | `eda.EdaAPI.fetch_lcsc_footprint` | `EdaAPI` | `fetch_lcsc_footprint` | `(self, lcsc_part: str, online_client: LcscOnlineClient \| None = None) -> LIB_Footprint` | Fetch only the PCB footprint for an online LCSC part code. |
 | `eda.EdaAPI.fetch_lcsc_part` | `EdaAPI` | `fetch_lcsc_part` | `(self, lcsc_part: str, include_pricing: bool = True, online_client: LcscOnlineClient \| None = None) -> LcscComponentBundle` | Fetch an online LCSC component bundle (symbol, optional footprint, device, and quote). |
 | `eda.EdaAPI.import_lcsc_part` | `EdaAPI` | `import_lcsc_part` | `(self, lcsc_part: str, overwrite: bool = False, include_pricing: bool = True, online_client: LcscOnlineClient \| None = None) -> LcscComponentBundle` | Fetch an online LCSC part and import its symbol, footprint, and device into lib_LibrariesList. |
@@ -185,7 +186,7 @@ Total declared interfaces: **213**
 | `sch.SCH_SelectControl.select_components` | `SCH_SelectControl` | `select_components` | `(self, designators: Sequence[str] \| None = None) -> list[str]` | Select components on the bound sheet (all components if designators is None). |
 | `sch.SCH_SelectControl.select_primitives` | `SCH_SelectControl` | `select_primitives` | `(self, primitive_uuids: Sequence[str], append: bool = False) -> list[str]` | Validate primitive UUIDs against the bound schematic and select them. |
 
-## PCB Engine Domain (`pcb`) (55 interfaces)
+## PCB Engine Domain (`pcb`) (56 interfaces)
 
 | Interface ID | Class | Method | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -231,6 +232,7 @@ Total declared interfaces: **213**
 | `pcb.PCB_ManufactureData.export_excellon_drill` | `PCB_ManufactureData` | `export_excellon_drill` | `(self, board: PCB_Document, output_path: Path \| str \| None = None) -> str` | Export Excellon M48 METRIC drill file covering vias, THT pads, NPTH pads, and holes. |
 | `pcb.PCB_ManufactureData.export_gerber_bundle` | `PCB_ManufactureData` | `export_gerber_bundle` | `(self, board: PCB_Document, output_dir: Path \| str \| None = None, solder_mask_expansion_mm: float = 0.0) -> dict[str, str]` | Export all active Gerber layers into a filename->RS-274X mapping (and optional dir). |
 | `pcb.PCB_ManufactureData.export_gerber_layer` | `PCB_ManufactureData` | `export_gerber_layer` | `(self, board: PCB_Document, layer: int \| PCB_LayerId, solder_mask_expansion_mm: float = 0.0) -> str` | Render a single PCB layer into an RS-274X Gerber string. |
+| `pcb.PCB_ManufactureData.export_html_viewer` | `PCB_ManufactureData` | `export_html_viewer` | `(self, board: PCB_Document, options: BoardViewerOptions \| None = None, lib_registry: LIB_LibrariesList \| None = None) -> tuple[str, BoardViewerSummary]` | Export a PCB document to a self-contained interactive HTML5 2D viewer. |
 | `pcb.PCB_ManufactureData.export_ipc_netlist_report` | `PCB_ManufactureData` | `export_ipc_netlist_report` | `(self, board: PCB_Document) -> dict[str, Any]` | Build structured IPC-style PCB net connectivity and ratsnest summary report. |
 | `pcb.PCB_ManufactureData.export_step` | `PCB_ManufactureData` | `export_step` | `(self, board: PCB_Document, options: StepExportOptions \| None = None) -> tuple[str, StepExportReport]` | Export a PCB document and placed components to ISO-10303-21 STEP AP214 geometry. |
 | `pcb.PCB_ManufactureData.review_prototype` | `PCB_ManufactureData` | `review_prototype` | `(self, board: PCB_Document, output_dir: Path \| str \| None = None, profile: FabCapabilityProfile \| None = None, rules: DeepDfmRules \| None = None, lib_registry: LIB_LibrariesList \| None = None, solder_mask_expansion_mm: float = 0.0) -> PrototypeReviewReport` | Run unified board-level DFM and deep Gerber/Excellon prototype manufacturing review. |

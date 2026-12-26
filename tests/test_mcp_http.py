@@ -245,7 +245,7 @@ def test_http_mcp_session_lifecycle_stateless_and_delete() -> None:
             session_id=sid,
         )
         assert st_tools == 200
-        assert len(json.loads(raw_tools.decode("utf-8"))["result"]["tools"]) == len(tool_definitions()) == 19
+        assert len(json.loads(raw_tools.decode("utf-8"))["result"]["tools"]) == len(tool_definitions()) == 20
 
         # 3. Unknown Mcp-Session-Id on POST/GET/DELETE -> 404
         st_unk_post, _, _ = _mcp_post(

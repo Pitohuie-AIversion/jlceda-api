@@ -74,6 +74,8 @@ jlceda drc routed.epro --board MainPCB
 jlceda panelize led_board.epro --rows 2 --cols 2 --mode vcut --out panel.epro
 jlceda export-step led_board.epro --out board.step
 jlceda export-step led_board.epro --detail detailed --out board_detailed.step
+jlceda view led_board.epro --out board_viewer.html
+jlceda view led_board.epro --board MainPCB --fab-tier precision --out board_viewer.html --overwrite --json
 jlceda quote-bom led_board.epro --qty 10 --out quote.csv
 jlceda quote-bom led_board.epro --qty 10 --offline --out quote_offline.csv
 jlceda search-lcsc "AMS1117-3.3" --limit 5
@@ -86,6 +88,12 @@ jlceda import-part C6186 led_board.epro --out led_with_c6186.epro
 - **等长与差分对**。Python 脚本可从 `jlceda.pcb` 导入 `measure_net_length`、`check_matched_lengths`、`check_diff_pairs` 和 `tune_net_length`。参见[等长测试示例](../tests/test_pcb_length_tuning.py)。
 - **拼板**。示例生成两行两列的 V 割拼板。使用邮票孔时改为 `--mode mousebites`。`--rail` 指定上下工艺边宽度（mm）。
 - **三维导出**。`export-step` 离线生成 STEP AP214 文件。按实际板厚设置 `--thickness`（默认 1.6 mm），使用 `--detail detailed` 可输出多实体精细器件封装（本体、1 脚倒角/缺口、弯脚/直插引脚、圆柱件）、板框槽孔/钻孔（`--include-holes/--no-include-holes`）及 AP214 表面着色（`--include-colors/--no-include-colors`）。
+- **二维交互式 PCB 查看器（HTML5）**。`jlceda view` 生成零外部依赖、可离线在浏览器打开的交互式 HTML5 2D 查看器，集中展示板框/开槽/禁布区、各铜层走线焊盘过孔、布尔裁剪后的铺铜（含散热焊盘桥接与被移除死铜孤岛）、矢量丝印、飞线与 DRC/DFM 问题定位（点击问题可自动居中并激活对应图层），同时支持正反面镜像翻转（`B`）、适应屏幕（`F`）、网络搜索高亮与两点测距（`M`）。常用选项：
+  - `--out` / `-o`：目标 `.html` / `.htm` 文件路径；`--overwrite` 允许覆盖已有文件。
+  - `--board` / `-b`：多板工程中指定板名或 UUID；`--title` 自定义页面标题。
+  - `--fab-tier`：`standard` 或 `precision`（控制 DFM 复核工艺等级），配合 `--thickness`（默认 `1.6` mm）与 `--solder-mask-expansion`。
+  - `--drc/--no-drc`、`--dfm/--no-dfm`、`--clipped-pours/--no-clipped-pours`、`--islands/--no-islands`、`--ratsnest/--no-ratsnest`：按需开关规则检查叠加层、真实铺铜裁剪及飞线。
+  - `--json`：以 JSON 格式输出 `BoardViewerSummary` 摘要。
 - **估价**。`--qty 10` 表示组装十块板。`quote-bom` 默认启用立创商城实时报价与库存查询（`--online`），离线或网络不可达时回退内置目录；使用 `--offline` 强制仅用离线目录，使用 `--strict-online` 禁用离线回退。留意 `Unpriced` 中未计价的条目，下单前请核实当前库存与实际价格。
 - **在线元件与封装拉取**。`search-lcsc`、`fetch-part`、`fetch-footprint` 和 `import-part` 支持直接按立创料号检索和获取真实符号/封装并导入 `.epro` / `.epro2` 工程（原地更新需要 `--overwrite`；`.eprj2` / `.eprj3` 需配合 `--out` 另存）。
 
@@ -96,10 +104,22 @@ jlceda import-part C6186 led_board.epro --out led_with_c6186.epro
 ```python
 from pathlib import Path
 from jlceda import EdaAPI
+from jlceda.pcb.viewer import BoardViewerOptions, export_board_viewer
 
 api = EdaAPI(workspace_root=Path.cwd())
 project = api.load_project("led_board.epro")
 print(project.name)  # LED_Board
+
+# 方式一：通过 EdaAPI 门面导出当前绑定 PCB 的交互式 HTML5 查看器
+opts = BoardViewerOptions(
+    output_path=Path("board_viewer.html"),
+    fab_tier="precision",
+    overwrite=True,
+)
+html_text, summary = api.export_board_viewer(options=opts)
+
+# 方式二：直接调用 jlceda.pcb.viewer 模块
+html_text2, summary2 = export_board_viewer(api.pcb_Document, options=opts, lib_registry=api.lib_LibrariesList)
 ```
 
 | 模块 | 入口与用途 |

@@ -49,7 +49,7 @@ print(json.dumps(entry, indent=2))
 | --- | --- |
 | `read` | `jlceda_catalog`、`jlceda_verify_manifest`、`jlceda_search_parts`、`jlceda_inspect_project`、`jlceda_run_erc`、`jlceda_run_drc`、`resources/*`；以及无写盘/无导入参数的 `jlceda_fetch_lcsc_part`、`jlceda_fetch_lcsc_footprint`、`jlceda_export_spice`、`jlceda_length_tuning`、`jlceda_quote_bom`、仅核验模式的 `jlceda_export_and_verify_mfg(verify_only=true)` |
 | `design` | `jlceda_define_part`、`jlceda_convert_project`、`jlceda_create_project`、`jlceda_autoroute`、`jlceda_panelize`；以及带写盘/导入参数的器件拉取、SPICE 导出与等长调线 |
-| `mfg` | `jlceda_export_and_verify_mfg`（导出/报告）、`jlceda_export_step`、带 `output_csv` 的 `jlceda_quote_bom` |
+| `mfg` | `jlceda_export_and_verify_mfg`（导出/报告）、`jlceda_export_step`、`jlceda_export_viewer`、带 `output_csv` 的 `jlceda_quote_bom` |
 | `live` | `jlceda_live_desktop`（操作本地/指定 EasyEDA Pro 桌面桥接） |
 | `admin` / `*` | 全部工具与资源权限 |
 

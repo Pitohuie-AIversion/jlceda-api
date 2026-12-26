@@ -493,7 +493,7 @@ def required_scope_for_tool(tool_name: str, arguments: Mapping[str, Any] | None 
         if bool(args.get("verify_only")) and not args.get("report_path"):
             return "read"
         return "mfg"
-    if tool_name == "jlceda_export_step":
+    if tool_name in ("jlceda_export_step", "jlceda_export_viewer"):
         return "mfg"
     if tool_name == "jlceda_quote_bom":
         return "mfg" if args.get("output_csv") else "read"

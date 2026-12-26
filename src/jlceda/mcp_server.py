@@ -23,7 +23,7 @@ from jsonschema import Draft202012Validator
 from jlceda._mcp_tools import tool_definitions
 from jlceda._project_io import extract_project_bom_rows, load_project_bundle, project_summary, select_board
 from jlceda._version import __version__
-from jlceda.catalog import get_interface_catalog, verify_manifest
+from jlceda.catalog import INTERFACE_CATALOG, get_interface_catalog, verify_manifest
 from jlceda.core.errors import BridgeError, ConflictError, JlcEdaError, NotFoundError, ValidationError
 from jlceda.core.geometry import (
     BBox,
@@ -93,6 +93,7 @@ from jlceda.pcb.step_export import (
     inspect_step_summary,
     validate_step_text,
 )
+from jlceda.pcb.viewer import BoardViewerOptions, export_board_viewer
 from jlceda.sch.erc import SCH_DRC
 from jlceda.sch.netlist import SCH_Netlist
 from jlceda.sch.primitives import SCH_PrimitiveComponent
@@ -201,6 +202,20 @@ def _check_outputs(name: str, args: dict[str, Any]) -> None:
             raise ConflictError(
                 f"Output exists: {rpt_path}. Choose a new path or explicitly set overwrite=true."
             )
+    if name == "jlceda_export_viewer":
+        out_raw = args.get("output_path")
+        if out_raw is not None:
+            dest = Path(str(out_raw))
+            if dest.suffix.lower() not in (".html", ".htm"):
+                raise ValidationError("output_path must use a .html or .htm extension.")
+            if dest.is_symlink():
+                raise ConflictError(
+                    f"Output exists: {dest}. Choose a new path or explicitly set overwrite=true."
+                )
+            if dest.is_dir():
+                raise ValidationError(
+                    f"output_path must be a file path, not a directory: {dest}"
+                )
     if args.get("overwrite") or args.get("verify_only"):
         return
     for key in ("dst_path", "output_path", "output_csv", "output_dir"):
@@ -446,6 +461,7 @@ class JlcEdaMcpServer:
             "jlceda_panelize": self._tool_panelize,
             "jlceda_export_and_verify_mfg": self._tool_export_and_verify_mfg,
             "jlceda_export_step": self._tool_export_step,
+            "jlceda_export_viewer": self._tool_export_viewer,
             "jlceda_quote_bom": self._tool_quote_bom,
             "jlceda_live_desktop": self._tool_live_desktop,
         }
@@ -527,7 +543,7 @@ class JlcEdaMcpServer:
             {
                 "uri": "jlceda://catalog",
                 "name": "jlceda API Catalog",
-                "description": "Full machine-readable catalog of all 213 jlceda design interfaces.",
+                "description": f"Full machine-readable catalog of all {len(INTERFACE_CATALOG)} jlceda design interfaces.",
                 "mimeType": "application/json",
             },
             {
@@ -1556,6 +1572,38 @@ class JlcEdaMcpServer:
                 "export": export_rep.model_dump(mode="json"),
                 "validation": val_rep.model_dump(mode="json"),
                 "geometry_summary": geom_summary,
+            }
+        finally:
+            project.close_project()
+
+    def _tool_export_viewer(self, args: dict[str, Any]) -> dict[str, Any]:
+        proj_path = Path(str(args["project_path"]))
+        out_path = Path(str(args["output_path"]))
+        opts = BoardViewerOptions(
+            title=args.get("title"),
+            output_path=out_path,
+            include_clipped_pours=bool(args.get("include_clipped_pours", True)),
+            include_removed_islands=bool(args.get("include_removed_islands", True)),
+            include_drc=bool(args.get("include_drc", True)),
+            include_dfm=bool(args.get("include_dfm", True)),
+            fab_tier=str(args.get("fab_tier", "standard")),  # type: ignore[arg-type]
+            board_thickness_mm=float(args.get("board_thickness_mm", 1.6)),
+            solder_mask_expansion_mm=float(args.get("solder_mask_expansion_mm", 0.0)),
+            include_ratsnest=bool(args.get("include_ratsnest", True)),
+            include_silkscreen_vectors=True,
+            use_system_font=True,
+            overwrite=bool(args.get("overwrite", False)),
+        )
+        project, info, lib_reg, _, pcb_docs = load_project_bundle(proj_path)
+        try:
+            entry, board = select_board(info, pcb_docs, args.get("board"))
+            _, summary = export_board_viewer(board, options=opts, lib_registry=lib_reg)
+            return {
+                "ok": True,
+                "board": entry.name,
+                "board_uuid": entry.uuid,
+                "output_path": summary.output_path,
+                "summary": summary.model_dump(mode="json"),
             }
         finally:
             project.close_project()

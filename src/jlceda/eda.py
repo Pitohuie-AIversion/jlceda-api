@@ -24,6 +24,7 @@ from jlceda.pcb.drc import PCB_DRC
 from jlceda.pcb.layers import PCB_Layer
 from jlceda.pcb.manufacture import PCB_ManufactureData
 from jlceda.pcb.step_export import StepExportOptions, StepExportReport
+from jlceda.pcb.viewer import BoardViewerOptions, BoardViewerSummary
 from jlceda.sch.controls import SCH_SelectControl
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.erc import SCH_DRC
@@ -108,6 +109,9 @@ class EdaAPI:
         self.sys_Bridge.register_method(
             "pcb.review_prototype", self._bridge_pcb_review_prototype
         )
+        self.sys_Bridge.register_method(
+            "pcb.export_html_viewer", self._bridge_pcb_export_html_viewer
+        )
         self.sys_Bridge.register_method("eda.sync_schematic_to_pcb", self.sync_schematic_to_pcb)
 
     def _bridge_catalog(self, domain: str | None = None) -> list[dict[str, Any]]:
@@ -138,6 +142,36 @@ class EdaAPI:
             solder_mask_expansion_mm=solder_mask_expansion_mm
         )
         return report.model_dump(mode="json")
+
+    def _bridge_pcb_export_html_viewer(
+        self,
+        title: str | None = None,
+        output_path: str | None = None,
+        include_clipped_pours: bool = True,
+        include_removed_islands: bool = True,
+        include_drc: bool = True,
+        include_dfm: bool = True,
+        fab_tier: str = "standard",
+        board_thickness_mm: float = 1.6,
+        solder_mask_expansion_mm: float = 0.0,
+        include_ratsnest: bool = True,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        opts = BoardViewerOptions(
+            title=title,
+            output_path=output_path,
+            include_clipped_pours=include_clipped_pours,
+            include_removed_islands=include_removed_islands,
+            include_drc=include_drc,
+            include_dfm=include_dfm,
+            fab_tier=fab_tier,  # type: ignore[arg-type]
+            board_thickness_mm=board_thickness_mm,
+            solder_mask_expansion_mm=solder_mask_expansion_mm,
+            include_ratsnest=include_ratsnest,
+            overwrite=overwrite,
+        )
+        _, summary = self.export_board_viewer(options=opts)
+        return summary.model_dump(mode="json")
 
     def _flush_bound_schematic(self) -> None:
         if self._bound_schematic_page_uuid is None or not self.dmt_Project.is_open():
@@ -374,6 +408,17 @@ class EdaAPI:
     ) -> tuple[str, StepExportReport]:
         """Export the active PCB document to ISO-10303-21 STEP AP214 3D geometry."""
         return self.pcb_ManufactureData.export_step(self.pcb_Document, options=options)
+
+    def export_board_viewer(
+        self,
+        options: BoardViewerOptions | None = None,
+    ) -> tuple[str, BoardViewerSummary]:
+        """Export the active PCB document to a self-contained interactive HTML5 2D viewer."""
+        return self.pcb_ManufactureData.export_html_viewer(
+            self.pcb_Document,
+            options=options,
+            lib_registry=self.lib_LibrariesList,
+        )
 
     def review_prototype_manufacturing(
         self,

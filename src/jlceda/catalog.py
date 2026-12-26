@@ -80,6 +80,16 @@ INTERFACE_CATALOG: list[CatalogEntry] = [
         module_path='jlceda.eda',
     ),
     CatalogEntry(
+        interface_id='eda.EdaAPI.export_board_viewer',
+        domain='eda',
+        class_name='EdaAPI',
+        method_name='export_board_viewer',
+        parameters=['options'],
+        signature='(self, options: BoardViewerOptions | None = None) -> tuple[str, BoardViewerSummary]',
+        summary='Export the active PCB document to a self-contained interactive HTML5 2D viewer.',
+        module_path='jlceda.eda',
+    ),
+    CatalogEntry(
         interface_id='eda.EdaAPI.fetch_lcsc_footprint',
         domain='eda',
         class_name='EdaAPI',
@@ -2027,6 +2037,16 @@ INTERFACE_CATALOG: list[CatalogEntry] = [
         parameters=['board', 'layer', 'solder_mask_expansion_mm'],
         signature='(self, board: PCB_Document, layer: int | PCB_LayerId, solder_mask_expansion_mm: float = 0.0) -> str',
         summary='Render a single PCB layer into an RS-274X Gerber string.',
+        module_path='jlceda.pcb.manufacture',
+    ),
+    CatalogEntry(
+        interface_id='pcb.PCB_ManufactureData.export_html_viewer',
+        domain='pcb',
+        class_name='PCB_ManufactureData',
+        method_name='export_html_viewer',
+        parameters=['board', 'options', 'lib_registry'],
+        signature='(self, board: PCB_Document, options: BoardViewerOptions | None = None, lib_registry: LIB_LibrariesList | None = None) -> tuple[str, BoardViewerSummary]',
+        summary='Export a PCB document to a self-contained interactive HTML5 2D viewer.',
         module_path='jlceda.pcb.manufacture',
     ),
     CatalogEntry(

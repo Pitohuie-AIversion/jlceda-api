@@ -168,6 +168,7 @@ def test_required_scope_dynamic_rules() -> None:
     assert required_scope_for_tool("jlceda_export_and_verify_mfg", {"verify_only": True}) == "read"
     assert required_scope_for_tool("jlceda_export_and_verify_mfg", {"verify_only": False}) == "mfg"
     assert required_scope_for_tool("jlceda_export_step", {}) == "mfg"
+    assert required_scope_for_tool("jlceda_export_viewer", {}) == "mfg"
     assert required_scope_for_tool("jlceda_live_desktop", {"action": "ping"}) == "live"
 
 
@@ -262,6 +263,7 @@ def test_multitenant_rbac_session_isolation_sandbox_and_audit_redaction(tmp_path
         assert "jlceda_create_project" not in bob_tools
         assert "jlceda_live_desktop" not in bob_tools
         assert "jlceda_export_step" not in bob_tools
+        assert "jlceda_export_viewer" not in bob_tools
 
         st_lt_a, _, lt_a = _call_mcp(
             srv.mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, token=alice_tok
@@ -271,8 +273,9 @@ def test_multitenant_rbac_session_isolation_sandbox_and_audit_redaction(tmp_path
         assert "jlceda_create_project" in alice_tools
         assert "jlceda_define_part" in alice_tools
         assert "jlceda_live_desktop" not in alice_tools
+        assert "jlceda_export_viewer" not in alice_tools
 
-        # Bob cannot call design tool -> 403
+        # Bob cannot call design or mfg tools -> 403
         st_forbid, _, err_forbid = _call_mcp(
             srv.mcp_url,
             {
@@ -285,6 +288,22 @@ def test_multitenant_rbac_session_isolation_sandbox_and_audit_redaction(tmp_path
         )
         assert st_forbid == 403
         assert err_forbid["error"]["code"] == -32003
+
+        st_forbid_view, _, err_forbid_view = _call_mcp(
+            srv.mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 301,
+                "method": "tools/call",
+                "params": {
+                    "name": "jlceda_export_viewer",
+                    "arguments": {"project_path": "a.epro", "output_path": "a.html"},
+                },
+            },
+            token=bob_tok,
+        )
+        assert st_forbid_view == 403
+        assert err_forbid_view["error"]["code"] == -32003
 
         # Alice creates session -> Bob CANNOT hijack or DELETE Alice's session (403)
         st_init, hdr_init, _ = _call_mcp(
@@ -413,6 +432,97 @@ def test_multitenant_rbac_session_isolation_sandbox_and_audit_redaction(tmp_path
     events = [json.loads(line) for line in audit_text.splitlines() if line.strip()]
     event_names = {e["event"] for e in events}
     assert {"tool_forbidden", "session_hijack_denied", "sandbox_denied", "rpc_call"} <= event_names
+
+
+def test_mfg_scoped_user_can_export_viewer_within_workspace_sandbox(tmp_path: Path) -> None:
+    carol_ws = tmp_path / "ws_carol"
+    outside_ws = tmp_path / "ws_outside"
+    carol_ws.mkdir()
+    outside_ws.mkdir()
+
+    carol_tok = "carol-mfg-token-2026-xyz"
+    store = ApiKeyStore.from_users(
+        [
+            JlcEdaAuthUser(
+                user_id="carol",
+                key_id="carol-k1",
+                token_sha256=hash_api_token(carol_tok),
+                scopes=frozenset({"read", "design", "mfg"}),
+                workspace_root=carol_ws,
+                rate_limit_rpm=50,
+            )
+        ]
+    )
+
+    mcp = JlcEdaMcpServer()
+    with JlcEdaHttpMcpServer(mcp, host="127.0.0.1", port=0, auth_store=store) as srv:
+        st_lt, _, lt = _call_mcp(
+            srv.mcp_url, {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, token=carol_tok
+        )
+        assert st_lt == 200
+        carol_tools = {t["name"] for t in lt["result"]["tools"]}
+        assert "jlceda_export_viewer" in carol_tools
+
+        st_cr, _, cr = _call_mcp(
+            srv.mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "jlceda_create_project",
+                    "arguments": {
+                        "output_path": "proj.epro",
+                        "name": "CarolProj",
+                        "components": [{"designator": "R1", "part": "R_0603"}],
+                    },
+                },
+            },
+            token=carol_tok,
+        )
+        assert st_cr == 200 and cr["result"]["isError"] is False
+
+        # Sandbox blocks writing viewer HTML outside carol_ws
+        st_esc, _, esc_body = _call_mcp(
+            srv.mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "jlceda_export_viewer",
+                    "arguments": {
+                        "project_path": "proj.epro",
+                        "output_path": str(outside_ws / "escape.html"),
+                    },
+                },
+            },
+            token=carol_tok,
+        )
+        assert st_esc == 403
+        assert "workspace_root" in esc_body["error"]["message"]
+        assert not (outside_ws / "escape.html").exists()
+
+        # Exporting inside carol_ws succeeds
+        st_ok, _, ok_body = _call_mcp(
+            srv.mcp_url,
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "jlceda_export_viewer",
+                    "arguments": {
+                        "project_path": "proj.epro",
+                        "output_path": "out/viewer.html",
+                    },
+                },
+            },
+            token=carol_tok,
+        )
+        assert st_ok == 200
+        assert ok_body["result"]["isError"] is False
+        assert (carol_ws / "out" / "viewer.html").is_file()
 
 
 def test_allowed_origins_allowed_hosts_and_rate_limiting() -> None:

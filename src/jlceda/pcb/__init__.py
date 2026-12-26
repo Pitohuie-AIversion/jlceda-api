@@ -1,6 +1,6 @@
 """PCB domain: stackup layers, primitives, board document, ECO sync, DRC, autoroute, tuning, panelize, STEP, pour clipping, fonts, and DFM."""
 
-from jlceda.pcb import autoroute, dfm_deep, dfm_verify, length_tuning, panelize, pour_engine, step_export, step_profiles, vector_font
+from jlceda.pcb import autoroute, dfm_deep, dfm_verify, length_tuning, panelize, pour_engine, step_export, step_profiles, vector_font, viewer
 from jlceda.pcb.autoroute import (
     AutoPlaceConfig,
     AutoPlaceReport,
@@ -106,6 +106,12 @@ from jlceda.pcb.vector_font import (
     render_text_polylines,
     text_metrics,
 )
+from jlceda.pcb.viewer import (
+    BoardViewerOptions,
+    BoardViewerSummary,
+    build_board_viewer_data,
+    export_board_viewer,
+)
 
 __all__ = [
     "ASCII_STROKE_GLYPHS",
@@ -113,6 +119,8 @@ __all__ = [
     "AutoPlaceReport",
     "AutoRouteConfig",
     "AutoRouteReport",
+    "BoardViewerOptions",
+    "BoardViewerSummary",
     "CJK_STROKE_GLYPHS",
     "Component3DModel",
     "Component3DPart",
@@ -175,6 +183,7 @@ __all__ = [
     "auto_place_components",
     "auto_route_board",
     "autoroute",
+    "build_board_viewer_data",
     "check_diff_pairs",
     "check_matched_lengths",
     "clip_pour",
@@ -184,6 +193,7 @@ __all__ = [
     "estimate_diff_impedance",
     "expand_primitive_to_polygon",
     "export_board_step",
+    "export_board_viewer",
     "extract_gerber_geometry",
     "format_prototype_review_markdown",
     "has_system_cjk_font",
@@ -208,4 +218,5 @@ __all__ = [
     "validate_step_text",
     "vector_font",
     "verify_manufacturing_dir",
+    "viewer",
 ]

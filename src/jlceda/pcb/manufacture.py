@@ -47,6 +47,7 @@ from jlceda.pcb.vector_font import (
 
 if TYPE_CHECKING:
     from jlceda.pcb.dfm_deep import DeepDfmRules, FabCapabilityProfile, PrototypeReviewReport
+    from jlceda.pcb.viewer import BoardViewerOptions, BoardViewerSummary
 
 _GERBER_FILENAMES: dict[int, str] = {
     int(PCB_LayerId.TOP_LAYER): "Gerber_TopLayer.GTL",
@@ -1224,6 +1225,17 @@ class PCB_ManufactureData:
     ) -> tuple[str, StepExportReport]:
         """Export a PCB document and placed components to ISO-10303-21 STEP AP214 geometry."""
         return export_board_step(board, options=options)
+
+    def export_html_viewer(
+        self,
+        board: PCB_Document,
+        options: BoardViewerOptions | None = None,
+        lib_registry: LIB_LibrariesList | None = None,
+    ) -> tuple[str, BoardViewerSummary]:
+        """Export a PCB document to a self-contained interactive HTML5 2D viewer."""
+        from jlceda.pcb.viewer import export_board_viewer
+
+        return export_board_viewer(board, options=options, lib_registry=lib_registry)
 
     def review_prototype(
         self,

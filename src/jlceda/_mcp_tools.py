@@ -32,7 +32,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_verify_manifest",
-            "description": "Verify all 213 cataloged jlceda interfaces and scan for AST stubs.",
+            "description": "Verify all 215 cataloged jlceda interfaces and scan for AST stubs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -592,6 +592,75 @@ def tool_definitions() -> list[dict[str, Any]]:
                     },
                 },
                 "required": ["project_path", "output_path"],
+            },
+        },
+        {
+            "name": "jlceda_export_viewer",
+            "description": "Export a PCB board to a self-contained offline interactive HTML5 2D viewer with clipped copper pours, thermal spokes, silkscreen vectors, ratsnest, DRC, and DFM overlays.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination HTML5 viewer file path (.html or .htm).",
+                    },
+                    "board": {"type": "string"},
+                    "title": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "description": "Optional custom viewer title.",
+                    },
+                    "include_clipped_pours": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Render boolean-clipped copper pours and thermal spokes.",
+                    },
+                    "include_removed_islands": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include removed dead-copper islands overlay.",
+                    },
+                    "include_drc": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include DRC violation overlay.",
+                    },
+                    "include_dfm": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include deep prototype DFM issue overlay.",
+                    },
+                    "fab_tier": {
+                        "type": "string",
+                        "enum": ["standard", "precision"],
+                        "default": "standard",
+                        "description": "Fabrication capability profile used when include_dfm=true.",
+                    },
+                    "board_thickness_mm": {
+                        "type": "number",
+                        "exclusiveMinimum": 0,
+                        "default": 1.6,
+                        "description": "Board thickness in mm for drill aspect-ratio checks.",
+                    },
+                    "solder_mask_expansion_mm": {
+                        "type": "number",
+                        "minimum": 0,
+                        "default": 0.0,
+                        "description": "Solder mask opening expansion per side in mm.",
+                    },
+                    "include_ratsnest": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include unrouted MST airwires overlay.",
+                    },
+                },
+                "required": ["project_path", "output_path"],
+            },
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "openWorldHint": False,
             },
         },
         {

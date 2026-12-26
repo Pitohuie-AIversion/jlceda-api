@@ -18,7 +18,7 @@ from rich.table import Table
 from jlceda._project_io import extract_project_bom_rows, load_project_bundle, project_summary
 from jlceda.catalog import get_interface_catalog, verify_manifest
 from jlceda.core.errors import ConflictError, JlcEdaError, ValidationError
-from jlceda.core.validation import require_non_negative
+from jlceda.core.validation import require_non_negative, require_positive
 from jlceda.dmt.models import DMT_Board, DMT_ProjectInfo
 from jlceda.dmt.native import ArchiveFormat, convert_project, detect_archive_format, write_native_project
 from jlceda.dmt.project import DMT_Project
@@ -46,6 +46,7 @@ from jlceda.pcb.drc import DrcReport, PCB_DRC
 from jlceda.pcb.manufacture import PCB_ManufactureData
 from jlceda.pcb.panelize import PanelConfig, PanelSeparationMode, panelize_board
 from jlceda.pcb.step_export import StepExportOptions, export_board_step
+from jlceda.pcb.viewer import BoardViewerOptions, export_board_viewer
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.erc import ErcReport, SCH_DRC
 from jlceda.sys.rpc_server import SYS_RpcServer
@@ -1090,6 +1091,155 @@ def cmd_export_step(
         f"({report.solid_count} solids, {report.component_count} components, "
         f"{report.entity_count} entities, thickness={report.board_thickness_mm:.2f} mm) "
         f"-> {report.output_path}"
+    )
+
+
+@app.command("view")
+def cmd_view(
+    epro_path: Path = typer.Argument(
+        ...,
+        help="Path to source project archive (.epro, .epro2, .eprj2, .eprj3).",
+    ),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="Destination HTML5 viewer file path (.html or .htm).",
+    ),
+    board: str | None = typer.Option(
+        None,
+        "--board",
+        "-b",
+        help="Board UUID or name (defaults to single board).",
+    ),
+    title: str | None = typer.Option(
+        None,
+        "--title",
+        help="Optional custom viewer title.",
+    ),
+    drc: bool = typer.Option(
+        True,
+        "--drc/--no-drc",
+        help="Include DRC violation overlay.",
+    ),
+    dfm: bool = typer.Option(
+        True,
+        "--dfm/--no-dfm",
+        help="Include deep prototype DFM issue overlay.",
+    ),
+    fab_tier: str = typer.Option(
+        "standard",
+        "--fab-tier",
+        help="Fabrication capability tier ('standard' or 'precision').",
+    ),
+    thickness: float = typer.Option(
+        1.6,
+        "--thickness",
+        help="Board thickness in mm for DFM checks.",
+    ),
+    clipped_pours: bool = typer.Option(
+        True,
+        "--clipped-pours/--no-clipped-pours",
+        help="Render boolean-clipped copper pours and thermal spokes.",
+    ),
+    islands: bool = typer.Option(
+        True,
+        "--islands/--no-islands",
+        help="Include removed dead-copper islands overlay.",
+    ),
+    ratsnest: bool = typer.Option(
+        True,
+        "--ratsnest/--no-ratsnest",
+        help="Include unrouted MST airwires overlay.",
+    ),
+    solder_mask_expansion: float = typer.Option(
+        0.0,
+        "--solder-mask-expansion",
+        help="Solder mask expansion per side in mm.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite/--no-overwrite",
+        help="Allow overwriting an existing --out HTML file.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Output viewer export summary as JSON.",
+    ),
+) -> None:
+    """Export a PCB board to a self-contained interactive offline HTML5 2D viewer."""
+    project: DMT_Project | None = None
+    try:
+        if out.suffix.lower() not in (".html", ".htm"):
+            raise ValidationError(
+                f"Output path must have a .html or .htm suffix, got {out.suffix!r}",
+                details={"output_path": str(out)},
+            )
+        if out.is_dir():
+            raise ValidationError(
+                f"Output path must be a file path, not a directory: {out}",
+                details={"output_path": str(out)},
+            )
+        clean_tier = fab_tier.strip().lower()
+        if clean_tier not in ("standard", "precision"):
+            raise ValidationError(
+                f"fab_tier must be 'standard' or 'precision', got {fab_tier!r}",
+                details={"fab_tier": fab_tier},
+            )
+        clean_thickness = require_positive(thickness, "thickness")
+        clean_expansion = require_non_negative(
+            solder_mask_expansion, "solder_mask_expansion"
+        )
+        _prepare_json_output_path(out, overwrite=overwrite)
+        opts = BoardViewerOptions(
+            title=title,
+            output_path=out,
+            include_clipped_pours=clipped_pours,
+            include_removed_islands=islands,
+            include_drc=drc,
+            include_dfm=dfm,
+            fab_tier=clean_tier,  # type: ignore[arg-type]
+            board_thickness_mm=clean_thickness,
+            solder_mask_expansion_mm=clean_expansion,
+            include_ratsnest=ratsnest,
+            overwrite=overwrite,
+        )
+
+        project, project_info, lib_reg, _, pcb_docs = _load_project_bundle(epro_path)
+        selected_meta, pcb_doc = _select_board(project, project_info, pcb_docs, board)
+        _, summary = export_board_viewer(pcb_doc, options=opts, lib_registry=lib_reg)
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    finally:
+        if project is not None and project.is_open():
+            project.close_project()
+
+    payload = summary.model_dump(mode="json")
+    payload["board_uuid"] = selected_meta.uuid
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Exported HTML5 viewer for {summary.board_name}[/green] "
+        f"({summary.copper_layers}L, {summary.component_count} components, "
+        f"{summary.pad_count} pads, {summary.track_count} tracks, "
+        f"{summary.via_count} vias, {summary.pour_count} pours) -> {summary.output_path}"
+    )
+    console.print(
+        f"  Clipped faces: {summary.clipped_face_count} | "
+        f"Removed islands: {summary.removed_island_count} | "
+        f"Thermal spokes: {summary.thermal_spoke_count} | "
+        f"Ratsnest: {summary.ratsnest_count} | "
+        f"DRC: {summary.drc_errors}E/{summary.drc_warnings}W | "
+        f"DFM: {summary.dfm_errors}E/{summary.dfm_warnings}W | "
+        f"Size: {summary.html_bytes} bytes"
     )
 
 

@@ -3,7 +3,7 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-    image: jlceda-mcp:0.1.5
+    image: jlceda-mcp:0.1.6
     restart: unless-stopped
     read_only: true
     tmpfs:

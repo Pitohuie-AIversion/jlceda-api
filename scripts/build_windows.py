@@ -42,8 +42,12 @@ def package(output: Path) -> None:
     manifest = json.loads((ROOT / EXT / "extension.json").read_text(encoding="utf-8"))
     plugin = EXT / f"{manifest['name']}-{manifest['version']}.eext"
     for item in (plugin, EXT / "README.md", Path("README.md"), Path("docs/AGENT_ONBOARDING.md"),
-                 Path("docs/MCP_AI_GUIDE.md"), Path("docs/USAGE.md"), Path("docs/INTERFACE_CATALOG.md"),
-                 Path("examples/led_board.py"), Path("examples/mcp_smoke.py"), Path("tests/test_pcb_length_tuning.py")):
+                 Path("docs/CLOUD_DEPLOYMENT.md"), Path("docs/MCP_AI_GUIDE.md"), Path("docs/USAGE.md"),
+                 Path("docs/INTERFACE_CATALOG.md"), Path("examples/led_board.py"),
+                 Path("examples/mcp_smoke.py"), Path("tests/test_pcb_length_tuning.py"),
+                 Path("Dockerfile"), Path(".dockerignore"),
+                 Path("deploy/Caddyfile"), Path("deploy/docker-compose.yml"),
+                 Path("deploy/nginx.conf.example"), Path("deploy/users.example.json")):
         (output / item).parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / item, output / item)
     (output / "MCP-Config.cmd").write_text(

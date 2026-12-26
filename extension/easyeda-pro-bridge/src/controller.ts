@@ -12,7 +12,7 @@ import {
   formatError,
 } from "./types";
 
-export const EXTENSION_VERSION = "0.1.5";
+export const EXTENSION_VERSION = "0.1.6";
 
 export function computeBackoffMs(attempt: number, options: ReconnectOptions = {}): number {
   const baseDelayMs = options.baseDelayMs ?? 1000;

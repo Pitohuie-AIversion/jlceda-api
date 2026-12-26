@@ -391,7 +391,7 @@ describe("config & normalization", () => {
       if (url.endsWith("/health")) {
         return makeJsonResponse(200, { ok: true, methods: ["sys.get_version"] });
       }
-      return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.5" });
+      return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.6" });
     });
 
     const fb = createMemoryFallback();
@@ -468,7 +468,7 @@ describe("transport & canvas auth/error handling", () => {
         return makeJsonResponse(200, { ok: true, methods: ["sys.get_version"] });
       }
       if (url.endsWith("/rpc")) {
-        return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: { version: "0.1.5" } });
+        return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: { version: "0.1.6" } });
       }
       if (url.includes("/canvas/poll")) {
         return makeJsonResponse(200, { id: "cmd-1", action: "ping", params: {} });
@@ -688,7 +688,7 @@ describe("auto-reconnect state machine, backoff, and race guards", () => {
           return makeEmptyResponse(401);
         }
         if (url.endsWith("/rpc")) {
-          return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.5" });
+          return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.6" });
         }
         if (url.includes("/canvas/poll")) {
           // Park on subsequent poll after first authorized poll succeeds
@@ -747,7 +747,7 @@ describe("auto-reconnect state machine, backoff, and race guards", () => {
           return makeJsonResponse(200, { ok: true, methods: [] });
         }
         if (url.endsWith("/rpc")) {
-          return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.5" });
+          return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.6" });
         }
         return makeEmptyResponse(404);
       },
@@ -864,7 +864,7 @@ describe("auto-reconnect state machine, backoff, and race guards", () => {
           return makeJsonResponse(200, { ok: true, methods: ["sys.get_version"] });
         }
         if (url.endsWith("/rpc")) {
-          return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.5" });
+          return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: "0.1.6" });
         }
         return makeEmptyResponse(404);
       },
@@ -933,7 +933,7 @@ describe("menu actions & backwards compatibility", () => {
         if (url.endsWith("/rpc")) {
           const req = JSON.parse(String(init?.body ?? "{}")) as { method?: string };
           if (req.method === "sys.get_version") {
-            return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: { version: "0.1.5" } });
+            return makeJsonResponse(200, { jsonrpc: "2.0", id: 1, result: { version: "0.1.6" } });
           }
           if (req.method === "eda.verify_manifest") {
             return makeJsonResponse(200, {

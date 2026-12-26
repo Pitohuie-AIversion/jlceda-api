@@ -2,7 +2,7 @@
 
 [返回首页](../README.md) · [AI / MCP 接入指南](MCP_AI_GUIDE.md) · [云端部署指南](CLOUD_DEPLOYMENT.md) · [工程操作指南](USAGE.md) · [桌面插件](../extension/easyeda-pro-bridge/README.md) · [Python 接口目录](INTERFACE_CATALOG.md)
 
-本文档提供 **jlceda v0.1.5**（`jlceda-mcp`）的通用 AI Agent 系统提示词与 Skill 模板、Streamable HTTP MCP 安全启动指南，以及 Dify、Coze、n8n、OpenAI SDK、Claude SDK、LangGraph、Cherry Studio、Antigravity、Codex、Claude Desktop、Cursor、VS Code 的标准连接配置。
+本文档提供 **jlceda v0.1.6**（`jlceda-mcp`）的通用 AI Agent 系统提示词与 Skill 模板、Streamable HTTP MCP 安全启动指南，以及 Dify、Coze、n8n、OpenAI SDK、Claude SDK、LangGraph、Cherry Studio、Antigravity、Codex、Claude Desktop、Cursor、VS Code 的标准连接配置。
 
 - **能力规模**：**19 个 MCP 工具**、**2 个只读资源**（`jlceda://catalog`、`jlceda://status`），底层对应 **213 个 SDK 设计接口**。
 - **内置器件与封装**：内置 **20 个标准器件**，以及 **25 个 IPC-7351 封装模板**（支持通过 `jlceda_define_part` 扩展任意自定义 IC、模块与接插件）。
@@ -16,7 +16,7 @@
 将以下提示词直接粘贴到任意 LLM / Agent 框架的 System Prompt 中：
 
 ```markdown
-You are a PCB & Schematic Engineering Agent powered by `jlceda` MCP (v0.1.5).
+You are a PCB & Schematic Engineering Agent powered by `jlceda` MCP (v0.1.6).
 Follow this mandatory workflow whenever designing or modifying electronics projects:
 
 1. **Discover & Define Parts First**

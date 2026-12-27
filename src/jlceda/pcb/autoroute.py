@@ -43,6 +43,7 @@ from jlceda.pcb.primitives import (
     PCB_PrimitivePour,
     PCB_PrimitiveRegion,
     PCB_PrimitiveVia,
+    _shape_bbox,
     distance_between_shapes,
     pad_to_shape,
 )
@@ -267,32 +268,6 @@ def _pad_copper_layers(board: PCB_Document, pad: PCB_PrimitivePad) -> set[int]:
     if board.layer_stack.is_copper_layer(pad.layer):
         return {pad.layer}
     return set()
-
-
-def _shape_bbox(shape: tuple[Any, ...]) -> tuple[float, float, float, float]:
-    kind = shape[0]
-    if kind == "circle":
-        _, c, r = shape
-        return (c.x - r, c.y - r, c.x + r, c.y + r)
-    if kind == "capsule":
-        _, a, b, r = shape
-        return (
-            min(a.x, b.x) - r,
-            min(a.y, b.y) - r,
-            max(a.x, b.x) + r,
-            max(a.y, b.y) + r,
-        )
-    if kind == "polyline":
-        _, pts, r = shape
-        xs = [p.x for p in pts]
-        ys = [p.y for p in pts]
-        return (min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r)
-    if kind == "polygon":
-        _, verts = shape
-        xs = [p.x for p in verts]
-        ys = [p.y for p in verts]
-        return (min(xs), min(ys), max(xs), max(ys))
-    raise ValidationError(f"Unsupported shape kind: {kind!r}")
 
 
 def _is_axis_aligned_rect(verts: list[Point2D]) -> tuple[float, float, float, float] | None:

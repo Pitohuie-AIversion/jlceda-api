@@ -66,6 +66,37 @@ def test_clean_routed_board_passes_drc_zero_errors() -> None:
     assert report.violations == []
 
 
+def test_clearance_prefilter_matches_exhaustive_report(monkeypatch) -> None:
+    from jlceda.pcb import drc
+
+    board = _build_clean_routed_board()
+    board.create_track((5, 8), (16, 8), width=0.2, layer=1, net_name="A")
+    # Include pairs a micron below, directly at, and a micron above the limit.
+    for x, gap in [(5, 0.149), (8, 0.15), (11, 0.151)]:
+        board.create_track((x, 8.2 + gap), (x + 1, 8.2 + gap), width=0.2, layer=1, net_name="B")
+    board.create_arc((15, 8), radius=0.5, start_angle=0, end_angle=180, width=0.2, layer=1, net_name="B")
+    board.create_text("R1", 10, 20, layer=PCB_LayerId.TOP_SILK)
+    checked = PCB_DRC().check(board)
+    assert any(v.rule_id == "DRC004" for v in checked.violations)
+    assert any(v.rule_id == "DRC009" for v in checked.violations)
+    monkeypatch.setattr(drc, "_bboxes_within", lambda *args: True)
+    assert checked == PCB_DRC().check(board)
+
+
+def test_far_apart_tracks_skip_exact_distance(monkeypatch) -> None:
+    from jlceda.pcb import drc
+
+    board = PCB_Document(name="Separated")
+    for i in range(50):
+        board.create_track((i, 0), (i, 10), width=0.2, layer=1, net_name=f"N{i}")
+
+    def unexpected(*args):
+        pytest.fail("Disjoint bounding boxes never need an exact distance")
+
+    monkeypatch.setattr(drc, "distance_between_shapes", unexpected)
+    PCB_DRC().check(board, rules=DrcRules(check_unrouted=False))
+
+
 def test_drc_rules_001_through_009() -> None:
     drc = PCB_DRC()
 

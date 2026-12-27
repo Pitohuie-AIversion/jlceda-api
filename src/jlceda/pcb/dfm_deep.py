@@ -74,7 +74,9 @@ from jlceda.pcb.primitives import (
     PCB_PrimitiveRegion,
     PCB_PrimitiveText,
     PCB_PrimitiveVia,
+    _bboxes_within,
     _rot_rect_vertices,
+    _shape_bbox,
     distance_between_shapes,
     distance_polygon_to_polygon,
     pad_to_shape,
@@ -418,40 +420,6 @@ class _SpatialGrid:
                         seen.add(idx)
                         out.append(idx)
         return out
-
-
-def _shape_bbox(shape: tuple[Any, ...]) -> tuple[float, float, float, float]:
-    kind = shape[0]
-    if kind == "circle":
-        _, c, r = shape
-        return (c.x - r, c.y - r, c.x + r, c.y + r)
-    if kind == "capsule":
-        _, a, b, r = shape
-        return (min(a.x, b.x) - r, min(a.y, b.y) - r, max(a.x, b.x) + r, max(a.y, b.y) + r)
-    if kind == "polyline":
-        _, pts, r = shape
-        xs = [p.x for p in pts]
-        ys = [p.y for p in pts]
-        return (min(xs) - r, min(ys) - r, max(xs) + r, max(ys) + r)
-    if kind == "polygon":
-        _, verts = shape
-        xs = [v.x for v in verts]
-        ys = [v.y for v in verts]
-        return (min(xs), min(ys), max(xs), max(ys))
-    raise ValidationError(f"Unsupported shape kind: {kind!r}")
-
-
-def _bboxes_within(
-    a: tuple[float, float, float, float],
-    b: tuple[float, float, float, float],
-    pad: float,
-) -> bool:
-    return not (
-        a[2] + pad < b[0]
-        or b[2] + pad < a[0]
-        or a[3] + pad < b[1]
-        or b[3] + pad < a[1]
-    )
 
 
 def _shape_center(shape: tuple[Any, ...]) -> Point2D:

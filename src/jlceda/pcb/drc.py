@@ -35,7 +35,9 @@ from jlceda.pcb.primitives import (
     PCB_PrimitiveRegion,
     PCB_PrimitiveText,
     PCB_PrimitiveVia,
+    _bboxes_within,
     _rot_rect_vertices,
+    _shape_bbox,
     distance_between_shapes,
     pad_to_shape,
 )
@@ -505,14 +507,21 @@ class PCB_DRC:
 
         # DRC004: Copper-to-copper clearance between different-net or unassigned copper primitives
         n_copper = len(copper_items)
+        # Reject distant pairs before expensive polygon and arc comparisons.
+        # Keep the original traversal order and exact checks for all candidates.
+        clearance = active_rules.min_clearance_mm + _EPS
+        for item in copper_items:
+            item["bbox"] = _shape_bbox(item["shape"])
         for i in range(n_copper):
             a = copper_items[i]
             for j in range(i + 1, n_copper):
                 b = copper_items[j]
+                if a["net_name"] and b["net_name"] and a["net_name"] == b["net_name"]:
+                    continue
+                if not _bboxes_within(a["bbox"], b["bbox"], clearance):
+                    continue
                 shared_layers = a["layers"] & b["layers"]
                 if not shared_layers:
-                    continue
-                if a["net_name"] and b["net_name"] and a["net_name"] == b["net_name"]:
                     continue
                 dist = distance_between_shapes(a["shape"], b["shape"])
                 if dist < active_rules.min_clearance_mm - _EPS:
@@ -535,11 +544,14 @@ class PCB_DRC:
         # DRC004 for pours: flag insufficient clearance rule OR direct unclipped polygon overlap
         for pour in pours:
             pour_shape = ("polygon", pour.points)
+            pour_bbox = _shape_bbox(pour_shape)
             low_clearance = pour.clearance_mm < active_rules.min_clearance_mm - _EPS
             for item in copper_items:
                 if pour.layer not in item["layers"]:
                     continue
                 if item["net_name"] == pour.net_name:
+                    continue
+                if not _bboxes_within(pour_bbox, item["bbox"], clearance):
                     continue
                 dist = distance_between_shapes(pour_shape, item["shape"])
                 if low_clearance and dist < active_rules.min_clearance_mm - _EPS:
@@ -712,6 +724,7 @@ class PCB_DRC:
         if active_rules.check_silkscreen_over_pad and silk_items:
             pads_only = [item for item in copper_items if item["kind"] == "pad"]
             for silk in silk_items:
+                silk_bbox = _shape_bbox(silk["shape"])
                 expected_copper = (
                     int(PCB_LayerId.TOP_LAYER)
                     if silk["layer"] == int(PCB_LayerId.TOP_SILK)
@@ -720,6 +733,8 @@ class PCB_DRC:
                 for pad_item in pads_only:
                     pad_side = pad_item.get("side_layer")
                     if pad_side not in (expected_copper, int(PCB_LayerId.MULTI_LAYER)):
+                        continue
+                    if not _bboxes_within(silk_bbox, pad_item["bbox"], _EPS):
                         continue
                     if distance_between_shapes(silk["shape"], pad_item["shape"]) <= _EPS:
                         violations.append(

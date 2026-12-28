@@ -64,9 +64,14 @@ def test_mcp_protocol_handshake_resources_and_errors() -> None:
     tools_resp = server.handle_message({"jsonrpc": "2.0", "id": 4, "method": "tools/list"})
     assert tools_resp is not None
     tools = tools_resp["result"]["tools"]
-    assert len(tools) == len(tool_definitions()) == 20
+    assert len(tools) == len(tool_definitions()) == 21
     tool_names = {t["name"] for t in tools}
-    assert {"jlceda_fetch_lcsc_part", "jlceda_fetch_lcsc_footprint", "jlceda_export_viewer"}.issubset(tool_names)
+    assert {
+        "jlceda_fetch_lcsc_part",
+        "jlceda_fetch_lcsc_footprint",
+        "jlceda_export_viewer",
+        "jlceda_export_sch_viewer",
+    }.issubset(tool_names)
     for tool in tools:
         assert tool["name"].startswith("jlceda_")
         assert tool["inputSchema"]["type"] == "object"
@@ -83,7 +88,7 @@ def test_mcp_protocol_handshake_resources_and_errors() -> None:
     )
     assert cat_read is not None
     catalog_data = json.loads(cat_read["result"]["contents"][0]["text"])
-    assert len(catalog_data) == len(INTERFACE_CATALOG) == 215
+    assert len(catalog_data) == len(INTERFACE_CATALOG) == 217
 
     stat_read = server.handle_message(
         {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "jlceda://status"}}
@@ -91,7 +96,7 @@ def test_mcp_protocol_handshake_resources_and_errors() -> None:
     assert stat_read is not None
     status_data = json.loads(stat_read["result"]["contents"][0]["text"])
     assert status_data["manifest_ok"] is True
-    assert status_data["verified_entries"] == len(INTERFACE_CATALOG) == 215
+    assert status_data["verified_entries"] == len(INTERFACE_CATALOG) == 217
 
     # Unknown resource -> -32002
     bad_res = server.handle_message(
@@ -298,6 +303,21 @@ def test_mcp_all_tools_end_to_end(tmp_path: Path) -> None:
     assert view_data["summary"]["component_count"] == 2
     assert viewer_path.is_file()
 
+    # HTML5 schematic viewer export
+    sch_viewer_path = tmp_path / "led_sch_viewer.html"
+    sch_view_res = server.call_tool(
+        "jlceda_export_sch_viewer",
+        {"project_path": str(proj_path), "output_path": str(sch_viewer_path)},
+    )
+    assert sch_view_res["isError"] is False, sch_view_res
+    sch_view_data = _parse_tool_json(sch_view_res)
+    assert sch_view_data["ok"] is True
+    assert sch_view_data["summary"]["component_count"] == 2
+    assert sch_view_data["summary"]["page_count"] >= 1
+    assert sch_view_data["output_path"] == str(sch_viewer_path.resolve())
+    assert sch_viewer_path.is_file()
+    assert "jlceda-viewer-data" in sch_viewer_path.read_text(encoding="utf-8")
+
     # BOM quote
     quote_csv = tmp_path / "quote.csv"
     quote = server.call_tool(
@@ -379,7 +399,7 @@ def test_mcp_cli_and_module_stdio_subprocess() -> None:
     assert len(lines) == 3
     r_init, r_list, r_call = (json.loads(ln) for ln in lines)
     assert r_init["result"]["protocolVersion"] == "2025-03-26"
-    assert len(r_list["result"]["tools"]) == len(tool_definitions()) == 20
+    assert len(r_list["result"]["tools"]) == len(tool_definitions()) == 21
     assert r_call["result"]["isError"] is False
     assert json.loads(r_call["result"]["content"][0]["text"])["ok"] is True
 
@@ -393,7 +413,7 @@ def test_mcp_cli_and_module_stdio_subprocess() -> None:
         check=False,
     )
     assert p_cli.returncode == 0, p_cli.stderr
-    assert len(json.loads(p_cli.stdout)) == len(tool_definitions()) == 20
+    assert len(json.loads(p_cli.stdout)) == len(tool_definitions()) == 21
 
 
 def test_modern_discovery_and_version_errors() -> None:
@@ -493,6 +513,7 @@ def test_fixed_position_native_output_and_conflicts(tmp_path: Path) -> None:
         ("jlceda_export_spice", "output_path", project),
         ("jlceda_export_step", "output_path", project),
         ("jlceda_export_viewer", "output_path", tmp_path / "existing_viewer.html"),
+        ("jlceda_export_sch_viewer", "output_path", tmp_path / "existing_viewer.html"),
         ("jlceda_quote_bom", "output_csv", project),
         ("jlceda_export_and_verify_mfg", "output_dir", tmp_path),
     ):

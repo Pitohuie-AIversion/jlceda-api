@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from jlceda.catalog import CatalogEntry, get_interface_catalog, verify_manifest
+from jlceda.core.errors import ConflictError
 from jlceda.core.validation import require_non_empty_str
 from jlceda.dmt.controls import DMT_EditorControl, DMT_SelectControl
 from jlceda.dmt.models import DMT_ProjectInfo
@@ -30,6 +31,7 @@ from jlceda.sch.document import SCH_Document
 from jlceda.sch.erc import SCH_DRC
 from jlceda.sch.manufacture import SCH_ManufactureData
 from jlceda.sch.netlist import SCH_Netlist
+from jlceda.sch.viewer import SchematicViewerOptions, SchematicViewerSummary
 from jlceda.sys.bridge import SYS_Bridge
 from jlceda.sys.environment import SYS_Environment
 from jlceda.sys.events import SYS_MessageBus
@@ -112,6 +114,9 @@ class EdaAPI:
         self.sys_Bridge.register_method(
             "pcb.export_html_viewer", self._bridge_pcb_export_html_viewer
         )
+        self.sys_Bridge.register_method(
+            "sch.export_html_viewer", self._bridge_sch_export_html_viewer
+        )
         self.sys_Bridge.register_method("eda.sync_schematic_to_pcb", self.sync_schematic_to_pcb)
 
     def _bridge_catalog(self, domain: str | None = None) -> list[dict[str, Any]]:
@@ -171,6 +176,35 @@ class EdaAPI:
             overwrite=overwrite,
         )
         _, summary = self.export_board_viewer(options=opts)
+        return summary.model_dump(mode="json")
+
+    def _bridge_sch_export_html_viewer(
+        self,
+        title: str | None = None,
+        output_path: str | None = None,
+        include_erc: bool = True,
+        include_net_labels: bool = True,
+        include_pin_numbers: bool = True,
+        include_grid: bool = True,
+        page_uuid: str | None = None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        if output_path is not None and not overwrite:
+            dest = Path(output_path)
+            if dest.is_symlink() or dest.exists():
+                raise ConflictError(
+                    f"Viewer output file already exists (pass overwrite=True to replace): {output_path}",
+                    details={"output_path": str(output_path)},
+                )
+        opts = SchematicViewerOptions(
+            title=title,
+            include_erc=include_erc,
+            include_net_labels=include_net_labels,
+            include_pin_numbers=include_pin_numbers,
+            include_grid=include_grid,
+            page_uuid=page_uuid,
+        )
+        _, summary = self.export_schematic_viewer(options=opts, output_path=output_path)
         return summary.model_dump(mode="json")
 
     def _flush_bound_schematic(self) -> None:
@@ -418,6 +452,42 @@ class EdaAPI:
             self.pcb_Document,
             options=options,
             lib_registry=self.lib_LibrariesList,
+        )
+
+    def export_schematic_viewer(
+        self,
+        options: SchematicViewerOptions | None = None,
+        output_path: Path | str | None = None,
+    ) -> tuple[str, SchematicViewerSummary]:
+        """Export all schematic pages of the open project (or the active sheet) to an interactive HTML5 2D viewer."""
+        docs: list[SCH_Document] = []
+        project_name: str | None = None
+        if self.dmt_Project.is_open():
+            self._flush_bound_schematic()
+            project_info = self.dmt_Project.get_project_info()
+            project_name = project_info.name
+            for sch in project_info.schematics:
+                for page in sch.pages:
+                    if page.uuid == self._bound_schematic_page_uuid:
+                        docs.append(self.sch_Document)
+                    elif page.document_data:
+                        docs.append(SCH_Document.from_dict(page.document_data))
+                    else:
+                        docs.append(
+                            SCH_Document(
+                                doc_uuid=page.uuid,
+                                name=page.name,
+                                sheet_number=page.sheet_number,
+                            )
+                        )
+        if not docs:
+            docs = [self.sch_Document]
+        return self.sch_ManufactureData.export_html_viewer(
+            docs,
+            output_path=output_path,
+            options=options,
+            lib_registry=self.lib_LibrariesList,
+            project_name=project_name,
         )
 
     def review_prototype_manufacturing(

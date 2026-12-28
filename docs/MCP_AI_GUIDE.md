@@ -62,7 +62,7 @@ jlceda mcp --http --host 127.0.0.1 --port 8766
 
 > 调用 jlceda_verify_manifest，告诉我 verified_entries、total_entries 和 stubs。再用 jlceda_search_parts 查 LED_0603，列出引脚号。
 
-正常返回 `215/215` 和空的 `stubs`。服务发布 **20 个工具、2 个只读资源**（含 `jlceda_fetch_lcsc_part` / `jlceda_fetch_lcsc_footprint` 在线立创商城器件/封装拉取工具、`jlceda_define_part` 自定义器件工具与 **25 个 IPC-7351 封装模板**）。215 是 SDK 的设计接口数量，工具按工作流程组合这些接口。客户端如果只显示工具，仍然可以完成下面的任务。
+正常返回 `217/217` 和空的 `stubs`。服务发布 **21 个工具、2 个只读资源**（含 `jlceda_fetch_lcsc_part` / `jlceda_fetch_lcsc_footprint` 在线立创商城器件/封装拉取工具、`jlceda_define_part` 自定义器件工具与 **25 个 IPC-7351 封装模板**）。217 是 SDK 的设计接口数量，工具按工作流程组合这些接口。客户端如果只显示工具，仍然可以完成下面的任务。
 
 ## 3. 生成第一块板
 
@@ -136,6 +136,7 @@ jlceda mcp --bridge-url http://127.0.0.1:8766 --print-config
 | `jlceda_export_and_verify_mfg` | 导出 Gerber、钻孔、BOM、CPL 和网表报告并做 DFM。`verify_only=true` 时仅检查已有 `output_dir`；设置 `deep=true`（支持 `fab_tier`、`board_thickness_mm`、`solder_mask_expansion_mm` 与 `.md`/`.json` `report_path`）可运行打样级复杂板深度复核 |
 | `jlceda_export_step` | 输出 STEP AP214（默认板厚 1.6 mm），支持 `detail_level="detailed"`（精细封装本体/引脚、槽孔钻孔 `include_holes`、表面着色 `include_colors`）并返回 `geometry_summary` |
 | `jlceda_export_viewer` | 导出自包含离线 HTML5 2D 交互式 PCB 查看器到 `output_path`（`.html`/`.htm`），支持 `board`、`title`、`include_clipped_pours`、`include_removed_islands`、`include_drc`、`include_dfm`、`fab_tier`（`standard`/`precision`）、`board_thickness_mm`、`solder_mask_expansion_mm`、`include_ratsnest` 与 `overwrite`，可在浏览器中进行图层控制、铺铜/孤岛检视、网表高亮、DRC/DFM 点击定位及测距 |
+| `jlceda_export_sch_viewer` | 导出自包含离线 HTML5 2D 交互式原理图查看器到 `output_path`（`.html`/`.htm`，需要 `mfg` 权限，默认不覆盖已有文件），汇总工程内所有原理图页，支持 `title`、`page`（页 UUID 或名称，作为首个显示页）、`include_erc`、`include_net_labels`、`include_pin_numbers`、`include_grid` 与 `overwrite`；浏览器中可多页切换、缩放平移、2.54 mm 网格、点击器件查看位号/值/LCSC/封装与引脚网络表、点击网络跨页高亮与跳转、按位号/值/LCSC 料号/网络搜索，以及 ERC001-ERC008 问题列表点击定位 |
 | `jlceda_quote_bom` | 按 `boards_qty` 默认启用在线 LCSC 实时阶梯报价与库存校验（`online=true`、`strict_online=false` 自动回退离线目录），选填 `output_csv`。未计价料号另行核实 |
 | `jlceda_live_desktop` | 读取连接与当前工程，支持 `selected`、`toast`、`sync_project`、`search_library`、`place_component`、`run_drc`，或用 `export` 写入 `output_path` |
 

@@ -94,6 +94,7 @@ from jlceda.pcb.step_export import (
     validate_step_text,
 )
 from jlceda.pcb.viewer import BoardViewerOptions, export_board_viewer
+from jlceda.sch.viewer import SchematicViewerOptions, export_schematic_viewer
 from jlceda.sch.erc import SCH_DRC
 from jlceda.sch.netlist import SCH_Netlist
 from jlceda.sch.primitives import SCH_PrimitiveComponent
@@ -202,7 +203,7 @@ def _check_outputs(name: str, args: dict[str, Any]) -> None:
             raise ConflictError(
                 f"Output exists: {rpt_path}. Choose a new path or explicitly set overwrite=true."
             )
-    if name == "jlceda_export_viewer":
+    if name in ("jlceda_export_viewer", "jlceda_export_sch_viewer"):
         out_raw = args.get("output_path")
         if out_raw is not None:
             dest = Path(str(out_raw))
@@ -462,6 +463,7 @@ class JlcEdaMcpServer:
             "jlceda_export_and_verify_mfg": self._tool_export_and_verify_mfg,
             "jlceda_export_step": self._tool_export_step,
             "jlceda_export_viewer": self._tool_export_viewer,
+            "jlceda_export_sch_viewer": self._tool_export_sch_viewer,
             "jlceda_quote_bom": self._tool_quote_bom,
             "jlceda_live_desktop": self._tool_live_desktop,
         }
@@ -1602,6 +1604,35 @@ class JlcEdaMcpServer:
                 "ok": True,
                 "board": entry.name,
                 "board_uuid": entry.uuid,
+                "output_path": summary.output_path,
+                "summary": summary.model_dump(mode="json"),
+            }
+        finally:
+            project.close_project()
+
+    def _tool_export_sch_viewer(self, args: dict[str, Any]) -> dict[str, Any]:
+        proj_path = Path(str(args["project_path"]))
+        out_path = Path(str(args["output_path"]))
+        opts = SchematicViewerOptions(
+            title=args.get("title"),
+            include_erc=bool(args.get("include_erc", True)),
+            include_net_labels=bool(args.get("include_net_labels", True)),
+            include_pin_numbers=bool(args.get("include_pin_numbers", True)),
+            include_grid=bool(args.get("include_grid", True)),
+            page_uuid=args.get("page"),
+        )
+        project, info, lib_reg, sch_docs, _ = load_project_bundle(proj_path)
+        try:
+            _, summary = export_schematic_viewer(
+                sch_docs,
+                out_path,
+                lib_registry=lib_reg,
+                project_name=info.name,
+                options=opts,
+            )
+            return {
+                "ok": True,
+                "project": info.name,
                 "output_path": summary.output_path,
                 "summary": summary.model_dump(mode="json"),
             }

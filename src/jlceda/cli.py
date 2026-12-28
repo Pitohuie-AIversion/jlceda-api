@@ -49,6 +49,7 @@ from jlceda.pcb.step_export import StepExportOptions, export_board_step
 from jlceda.pcb.viewer import BoardViewerOptions, export_board_viewer
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.erc import ErcReport, SCH_DRC
+from jlceda.sch.viewer import SchematicViewerOptions, export_schematic_viewer
 from jlceda.sys.rpc_server import SYS_RpcServer
 
 app = typer.Typer(
@@ -1240,6 +1241,124 @@ def cmd_view(
         f"DRC: {summary.drc_errors}E/{summary.drc_warnings}W | "
         f"DFM: {summary.dfm_errors}E/{summary.dfm_warnings}W | "
         f"Size: {summary.html_bytes} bytes"
+    )
+
+
+@app.command("view-sch")
+def cmd_view_sch(
+    epro_path: Path = typer.Argument(
+        ...,
+        help="Path to source project archive (.epro, .epro2, .eprj2, .eprj3).",
+    ),
+    out: Path = typer.Option(
+        ...,
+        "--out",
+        "-o",
+        help="Destination HTML5 viewer file path (.html or .htm).",
+    ),
+    title: str | None = typer.Option(
+        None,
+        "--title",
+        help="Optional custom viewer title.",
+    ),
+    page: str | None = typer.Option(
+        None,
+        "--page",
+        "-p",
+        help="Schematic page UUID or name to show first (defaults to the first page).",
+    ),
+    erc: bool = typer.Option(
+        True,
+        "--erc/--no-erc",
+        help="Include the ERC violation overlay and issue list.",
+    ),
+    net_labels: bool = typer.Option(
+        True,
+        "--net-labels/--no-net-labels",
+        help="Show net labels, power and ground flags initially.",
+    ),
+    pin_numbers: bool = typer.Option(
+        True,
+        "--pin-numbers/--no-pin-numbers",
+        help="Show pin numbers initially.",
+    ),
+    grid: bool = typer.Option(
+        True,
+        "--grid/--no-grid",
+        help="Show the 2.54 mm (100 mil) schematic grid initially.",
+    ),
+    overwrite: bool = typer.Option(
+        False,
+        "--overwrite/--no-overwrite",
+        help="Allow overwriting an existing --out HTML file.",
+    ),
+    as_json: bool = typer.Option(
+        False,
+        "--json",
+        help="Output viewer export summary as JSON.",
+    ),
+) -> None:
+    """Export all schematic pages to a self-contained interactive offline HTML5 2D viewer."""
+    project: DMT_Project | None = None
+    try:
+        if out.suffix.lower() not in (".html", ".htm"):
+            raise ValidationError(
+                f"Output path must have a .html or .htm suffix, got {out.suffix!r}",
+                details={"output_path": str(out)},
+            )
+        if out.is_dir():
+            raise ValidationError(
+                f"Output path must be a file path, not a directory: {out}",
+                details={"output_path": str(out)},
+            )
+        _prepare_json_output_path(out, overwrite=overwrite)
+        opts = SchematicViewerOptions(
+            title=title,
+            include_erc=erc,
+            include_net_labels=net_labels,
+            include_pin_numbers=pin_numbers,
+            include_grid=grid,
+            page_uuid=page,
+        )
+        project, project_info, lib_reg, sch_docs, _ = _load_project_bundle(epro_path)
+        _, summary = export_schematic_viewer(
+            sch_docs,
+            out,
+            lib_registry=lib_reg,
+            project_name=project_info.name,
+            options=opts,
+        )
+    except JlcEdaError as exc:
+        _console(stderr=True).print(f"[red]Error [{exc.code}]: {exc.message}[/red]")
+        raise typer.Exit(code=1) from exc
+    except OSError as exc:
+        _console(stderr=True).print(f"[red]I/O error: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    finally:
+        if project is not None and project.is_open():
+            project.close_project()
+
+    payload = summary.model_dump(mode="json")
+    if as_json:
+        _emit_json(payload)
+        return
+
+    console = _console()
+    console.print(
+        f"[green]Exported HTML5 schematic viewer for {summary.project_name}[/green] "
+        f"({summary.page_count} pages, {summary.component_count} components, "
+        f"{summary.pin_count} pins, {summary.wire_count} wires, "
+        f"{summary.net_count} nets) -> {summary.output_path}"
+    )
+    erc_text = (
+        "off"
+        if summary.erc_passed is None
+        else f"{'PASS' if summary.erc_passed else 'FAIL'} {summary.erc_errors}E/{summary.erc_warnings}W"
+    )
+    console.print(
+        f"  Buses: {summary.bus_count} | Net flags: {summary.net_flag_count} | "
+        f"Junctions: {summary.junction_count} | No-connects: {summary.no_connect_count} | "
+        f"ERC: {erc_text} | Size: {summary.html_bytes} bytes"
     )
 
 

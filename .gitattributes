@@ -1,0 +1,8 @@
+# Scoped to the CI / container deployment assets only (no repo-wide eol rules).
+# These files are consumed by Linux tooling (Docker, Caddy, nginx, GitHub Actions) and
+# must stay LF even when checked out on Windows with core.autocrlf=true.
+.github/workflows/*.yml text eol=lf
+Dockerfile text eol=lf
+.dockerignore text eol=lf
+deploy/* text eol=lf
+tests/test_ci_and_docker.py text eol=lf

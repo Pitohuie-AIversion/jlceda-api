@@ -10,12 +10,17 @@
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
 		-Server
 	}
 
 	reverse_proxy jlceda-mcp:8766 {
 		# Disable buffering so Streamable HTTP SSE streams flush immediately
 		flush_interval -1
+		# Active upstream health checks via the unauthenticated /health endpoint
+		health_uri /health
+		health_interval 30s
+		health_timeout 5s
 		header_up Host {host}
 		header_up X-Forwarded-For {remote_host}
 		header_up X-Forwarded-Proto {scheme}

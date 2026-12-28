@@ -447,7 +447,7 @@ def test_cli_verify_mfg_deep_review_mfg_and_export_step(tmp_path: Path) -> None:
 
 def test_mcp_mfg_deep_report_overwrite_and_step_detailed(tmp_path: Path) -> None:
     server = JlcEdaMcpServer()
-    assert len(server.list_tools()) == len(tool_definitions()) == 20
+    assert len(server.list_tools()) == len(tool_definitions()) == 21
 
     clean_epro = _build_clean_project(tmp_path, "mcp_clean.epro")
     cy_epro = _build_clean_project(tmp_path, "mcp_cy.epro", with_courtyard_collision=True)

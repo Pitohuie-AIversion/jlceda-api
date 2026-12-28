@@ -23,6 +23,12 @@
 jlceda mcp --init-users ./deploy/users.json
 ```
 
+文件由宿主机当前用户创建且权限为 `600`。若通过 Docker Compose 部署，容器以 UID `10001` 运行，必须先移交文件属主（保持 `600`），否则容器无法读取、永远不会 healthy，依赖它的 Caddy 也不会启动：
+
+```bash
+sudo chown 10001:10001 deploy/users.json
+```
+
 如需为新成员追加密钥，在 Python 中调用 `jlceda.mcp_auth.generate_user_entry` 生成条目并粘贴到 `users.json` 的 `users` 数组：
 
 ```python
@@ -49,7 +55,7 @@ print(json.dumps(entry, indent=2))
 | --- | --- |
 | `read` | `jlceda_catalog`、`jlceda_verify_manifest`、`jlceda_search_parts`、`jlceda_inspect_project`、`jlceda_run_erc`、`jlceda_run_drc`、`resources/*`；以及无写盘/无导入参数的 `jlceda_fetch_lcsc_part`、`jlceda_fetch_lcsc_footprint`、`jlceda_export_spice`、`jlceda_length_tuning`、`jlceda_quote_bom`、仅核验模式的 `jlceda_export_and_verify_mfg(verify_only=true)` |
 | `design` | `jlceda_define_part`、`jlceda_convert_project`、`jlceda_create_project`、`jlceda_autoroute`、`jlceda_panelize`；以及带写盘/导入参数的器件拉取、SPICE 导出与等长调线 |
-| `mfg` | `jlceda_export_and_verify_mfg`（导出/报告）、`jlceda_export_step`、`jlceda_export_viewer`、带 `output_csv` 的 `jlceda_quote_bom` |
+| `mfg` | `jlceda_export_and_verify_mfg`（导出/报告）、`jlceda_export_step`、`jlceda_export_viewer`、`jlceda_export_sch_viewer`、带 `output_csv` 的 `jlceda_quote_bom` |
 | `live` | `jlceda_live_desktop`（操作本地/指定 EasyEDA Pro 桌面桥接） |
 | `admin` / `*` | 全部工具与资源权限 |
 
@@ -59,7 +65,7 @@ print(json.dumps(entry, indent=2))
 
 ## 2. Docker Compose + Caddy 自动 HTTPS 部署
 
-1. 准备 `deploy/users.json`（参见第 1 步），确认权限为 `600` 且勿提交至 Git。
+1. 准备 `deploy/users.json`（参见第 1 步），确认权限为 `600` 且勿提交至 Git，并执行 `sudo chown 10001:10001 deploy/users.json` 将其移交给容器用户（UID `10001`）。
 2. 设置域名与白名单环境变量后启动：
 
 ```bash
@@ -71,7 +77,8 @@ docker compose -f deploy/docker-compose.yml up -d --build
 
 部署拓扑说明（见 [Dockerfile](../Dockerfile)、[docker-compose.yml](../deploy/docker-compose.yml)、[Caddyfile](../deploy/Caddyfile)）：
 - 容器以非 root 用户 `jlceda`（UID `10001`）运行，根文件系统只读（`read_only: true`），`cap_drop: [ALL]`，`no-new-privileges:true`。
-- 仅 `caddy` 暴露 `80/443`，`jlceda-mcp:8766` 仅在 Docker 内网 `mcp_internal` 可达。
+- 仅 `caddy` 暴露 `80/443`，`jlceda-mcp:8766` 仅在 Docker 内网 `mcp_internal`（`internal: true`，无外网出口）可达；`caddy` 另接 `edge` 网络以发布端口并申请证书。
+- `jlceda-mcp` 带 `healthcheck`（`/health`），`caddy` 通过 `depends_on: condition: service_healthy` 等待其就绪；另有 `init: true`、`pids_limit`、内存/CPU 限额与日志轮转。
 - `Caddyfile` 已配置 `flush_interval -1` 以确保 SSE 事件流实时推送。
 - 如使用自有 Nginx，可参考 [deploy/nginx.conf.example](../deploy/nginx.conf.example)（务必保留 `proxy_buffering off;`）。
 
@@ -101,10 +108,22 @@ jlceda mcp --http \
 
 - **密钥轮换与吊销**：新增同 `user_id` 的新 `key_id` 条目 → 分发新令牌 → 将旧条目的 `"revoked": true` 或删除旧条目并重启服务（编程调用支持 `auth_store.reload()`）。
 - **代理头信任**：仅在明确位于 Caddy / Nginx 等可信反向代理之后时开启 `--trust-proxy-headers`；公网直连时**务必关闭**以防止伪造 `X-Forwarded-For` 绕过 IP 限流或污染审计日志。
-- **离线运行**：若部署环境无外网访问，设置 `JLCEDA_LCSC_OFFLINE=1` 避免在线 LCSC 请求超时。
+- **离线运行 / 在线 LCSC**：Compose 默认 `JLCEDA_LCSC_OFFLINE=1`，且 `mcp_internal` 为内网无出口，避免在线 LCSC 请求超时。如需在线查询 LCSC，请设置 `JLCEDA_LCSC_OFFLINE=0`，并在 `deploy/docker-compose.yml` 中为 `jlceda-mcp` 服务额外加入 `edge` 网络。
 - **安全基线核对**：
   - [ ] 使用 `--auth-config`（哈希存储）而非明文共享令牌
   - [ ] 为每个租户配置独立 `workspace_root` 且不授予多余 `live` / `admin` 权限
   - [ ] 配置 `--allowed-host` 与 `--allowed-origin`
   - [ ] 启用 HTTPS（Caddy/Nginx 或 `--tls-cert`/`--tls-key`）
   - [ ] 开启 `--rate-limit-rpm` 与 `--audit-log`
+
+---
+
+## 5. 持续集成（GitHub Actions）
+
+工作流 `.github/workflows/ci.yml`（`push` 到 `main`、`pull_request`、手动触发；权限仅 `contents: read`，同一 PR 的旧运行会被取消）包含三个任务：
+
+- **`python-tests`**：Ubuntu（Python 3.11 / 3.12 / 3.13）+ Windows（3.12）；安装可编辑包后依次执行 `jlceda verify-manifest --strict`、`docs/INTERFACE_CATALOG.md` 与 `render_interface_catalog_markdown()` 逐字节比对（LF 归一化）、`pytest -q`；Linux 上额外保证 `openssl` 存在，并断言原生 TLS 与符号链接沙箱测试**真正执行而非跳过**。
+- **`extension-tests`**（Node 22）：`npm ci`、`npm run typecheck`、`npm run build`、`npm test`，再运行 `scripts/pack_eext.py` 并用 `python3 -m zipfile -t` 校验 `.eext`。
+- **`packaging-and-docker`**：构建 sdist/wheel 并校验其包含 `Dockerfile`、`.dockerignore`、`deploy/*`、本文档；校验 Compose 与 Caddyfile；构建镜像后检查 UID `10001`、容器内 `verify-manifest --strict`、多用户 `/health`（`auth_mode: multi_user`）、未认证 `/mcp` 返回 `401`、管理员令牌 `ping` 返回 `200`、`HEALTHCHECK` 变为 healthy 以及 `SIGTERM` 优雅退出，并用宿主机生成的 `users.json`（`chown 10001:10001`）端到端拉起 Compose。
+
+本地可运行 `python -m pytest tests/test_ci_and_docker.py` 静态校验 Dockerfile、Compose、Caddy、Nginx 与示例用户文件。

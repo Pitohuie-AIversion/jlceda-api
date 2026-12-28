@@ -1,23 +1,29 @@
-.git
-.gitignore
-.venv
-venv
-__pycache__
-*.py[cod]
-*.egg-info
-build
-dist
-tests
-extension/easyeda-pro-bridge/node_modules
-extension/easyeda-pro-bridge/dist
-.pytest_cache
-.mypy_cache
-.ruff_cache
-.env
-.env.*
-*.epro
-*.epro2
-*.eprj2
-*.eprj3
-deploy/users.json
-deploy/certs
+# Allow-list build context: the Dockerfile only needs packaging metadata and the
+# Python sources. Everything else (VCS data, virtualenvs, caches, tests, docs,
+# extension, example projects, credentials, certificates) stays out of the
+# build context and therefore out of every image layer.
+*
+
+!pyproject.toml
+!README.md
+!src/
+!src/**
+
+# Defense in depth: never ship caches, bytecode, secrets or EDA project files even
+# if they appear below an allow-listed path.
+**/__pycache__
+**/*.py[cod]
+**/*.egg-info
+**/.pytest_cache
+**/.mypy_cache
+**/.ruff_cache
+**/.env
+**/.env.*
+**/*.pem
+**/*.key
+**/*.crt
+**/users.json
+**/*.epro
+**/*.epro2
+**/*.eprj2
+**/*.eprj3

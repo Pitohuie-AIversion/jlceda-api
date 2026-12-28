@@ -1,22 +1,35 @@
 # Example Nginx reverse proxy for jlceda Streamable HTTP MCP (HTTPS + SSE).
 # Replace mcp.example.com and certificate paths with your own domain & certs.
+# Requires nginx >= 1.25.1 for the standalone `http2 on;` directive.
 
 limit_req_zone $binary_remote_addr zone=jlceda_mcp:10m rate=20r/s;
 
 server {
-    listen 443 ssl http2;
+    listen 80;
     server_name mcp.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    http2 on;
+    server_name mcp.example.com;
+    server_tokens off;
 
     ssl_certificate     /etc/letsencrypt/live/mcp.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/mcp.example.com/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
     ssl_ciphers         HIGH:!aNULL:!MD5;
+    ssl_session_timeout 1d;
+    ssl_session_cache   shared:jlceda_mcp_tls:10m;
+    ssl_session_tickets off;
 
     client_max_body_size 50m;
 
     add_header Strict-Transport-Security "max-age=31536000; includeSubDomains" always;
     add_header X-Content-Type-Options "nosniff" always;
     add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
 
     location / {
         limit_req zone=jlceda_mcp burst=40 nodelay;
@@ -24,13 +37,16 @@ server {
         proxy_http_version 1.1;
 
         proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # jlceda runs with --trust-proxy-headers: overwrite (never append to) client-supplied
+        # forwarding headers so end users cannot spoof their source address.
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header Connection "";
 
         # Required for Streamable HTTP SSE responses
         proxy_buffering off;
         proxy_cache off;
+        gzip off;
         proxy_read_timeout 3600s;
         proxy_send_timeout 3600s;
     }

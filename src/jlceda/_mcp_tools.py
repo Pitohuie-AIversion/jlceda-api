@@ -32,7 +32,7 @@ def tool_definitions() -> list[dict[str, Any]]:
         },
         {
             "name": "jlceda_verify_manifest",
-            "description": "Verify all 215 cataloged jlceda interfaces and scan for AST stubs.",
+            "description": "Verify all 217 cataloged jlceda interfaces and scan for AST stubs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -653,6 +653,61 @@ def tool_definitions() -> list[dict[str, Any]]:
                         "type": "boolean",
                         "default": True,
                         "description": "Include unrouted MST airwires overlay.",
+                    },
+                },
+                "required": ["project_path", "output_path"],
+            },
+            "annotations": {
+                "readOnlyHint": False,
+                "destructiveHint": True,
+                "openWorldHint": False,
+            },
+        },
+        {
+            "name": "jlceda_export_sch_viewer",
+            "description": "Export all schematic pages of a project to a self-contained offline interactive HTML5 2D viewer with multi-page tabs, symbol graphics, pin-to-net tables, cross-page net highlighting, search, and an ERC overlay.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "project_path": {"type": "string"},
+                    "output_path": {
+                        "type": "string",
+                        "description": "Destination HTML5 viewer file path (.html or .htm).",
+                    },
+                    "title": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "description": "Optional custom viewer title.",
+                    },
+                    "page": {
+                        "type": "string",
+                        "pattern": r"\S",
+                        "description": "Schematic page UUID or name to show first (defaults to the first page).",
+                    },
+                    "include_erc": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Include the ERC violation overlay and issue list.",
+                    },
+                    "include_net_labels": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Show net labels, power and ground flags initially.",
+                    },
+                    "include_pin_numbers": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Show pin numbers initially.",
+                    },
+                    "include_grid": {
+                        "type": "boolean",
+                        "default": True,
+                        "description": "Show the 2.54 mm (100 mil) schematic grid initially.",
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": "Allow replacing an existing output_path file.",
                     },
                 },
                 "required": ["project_path", "output_path"],

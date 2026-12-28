@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +14,7 @@ from jlceda.lib.registry import LIB_LibrariesList
 from jlceda.sch.document import SCH_Document
 from jlceda.sch.netlist import SCH_Netlist, normalize_documents
 from jlceda.sch.primitives import SCH_PrimitiveComponent
+from jlceda.sch.viewer import SchematicViewerOptions, SchematicViewerSummary, export_schematic_viewer
 
 
 def _natural_sort_key(text: str) -> list[tuple[int, int | str]]:
@@ -160,3 +161,20 @@ class SCH_ManufactureData:
         if normalized_fmt == "json":
             return extractor.to_json(netlist_data)
         return extractor.to_spice(netlist_data, lib_registry=lib_registry)
+
+    def export_html_viewer(
+        self,
+        documents: SCH_Document | Sequence[SCH_Document] | Mapping[str, SCH_Document],
+        output_path: Path | str | None = None,
+        options: SchematicViewerOptions | None = None,
+        lib_registry: LIB_LibrariesList | None = None,
+        project_name: str | None = None,
+    ) -> tuple[str, SchematicViewerSummary]:
+        """Export schematic pages to a self-contained interactive HTML5 2D viewer."""
+        return export_schematic_viewer(
+            documents,
+            output_path,
+            lib_registry=lib_registry,
+            project_name=project_name,
+            options=options,
+        )

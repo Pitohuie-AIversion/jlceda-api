@@ -35,6 +35,13 @@ from jlceda.sch.spice import (
     normalize_spice_value,
     validate_spice_netlist,
 )
+from jlceda.sch.viewer import (
+    SchematicViewerOptions,
+    SchematicViewerPageSummary,
+    SchematicViewerSummary,
+    build_schematic_viewer_data,
+    export_schematic_viewer,
+)
 
 __all__ = [
     "ErcReport",
@@ -63,9 +70,14 @@ __all__ = [
     "SCH_PrimitiveText",
     "SCH_PrimitiveWire",
     "SCH_SelectControl",
+    "SchematicViewerOptions",
+    "SchematicViewerPageSummary",
+    "SchematicViewerSummary",
     "SpiceExportOptions",
     "SpiceValidationIssue",
     "SpiceValidationReport",
+    "build_schematic_viewer_data",
+    "export_schematic_viewer",
     "export_spice_netlist",
     "normalize_spice_value",
     "validate_spice_netlist",

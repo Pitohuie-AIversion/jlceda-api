@@ -169,7 +169,7 @@ def test_extension_bridge_e2e_token_auth_and_reverse_canvas_channel() -> None:
         assert canvas_result == {"ok": True, "client": "easyeda-pro", "has_eda": True}
 
 
-def test_extension_manifest_bundle_ts_tests_and_eext_package() -> None:
+def test_extension_manifest_bundle_ts_tests_and_eext_package(tmp_path: Path) -> None:
     node_exe = shutil.which("node")
     if node_exe is None:
         pytest.skip("Node.js not available in PATH")
@@ -207,9 +207,10 @@ def test_extension_manifest_bundle_ts_tests_and_eext_package() -> None:
     )
     assert ts_proc.returncode == 0, f"stdout:\n{ts_proc.stdout}\nstderr:\n{ts_proc.stderr}"
 
-    # Package .eext archive and verify contents
+    # Package .eext archive into tmp_path (never overwrite the tracked archive) and verify contents
+    eext_path = tmp_path / "packed" / f"{manifest['name']}-{manifest['version']}.eext"
     pack_proc = subprocess.run(
-        [sys.executable, str(PACK_SCRIPT_PATH)],
+        [sys.executable, str(PACK_SCRIPT_PATH), str(eext_path)],
         cwd=str(EXT_DIR),
         capture_output=True,
         text=True,
@@ -219,14 +220,77 @@ def test_extension_manifest_bundle_ts_tests_and_eext_package() -> None:
     )
     assert pack_proc.returncode == 0, f"stdout:\n{pack_proc.stdout}\nstderr:\n{pack_proc.stderr}"
 
-    eext_path = EXT_DIR / f"{manifest['name']}-{manifest['version']}.eext"
     assert eext_path.is_file(), f"Expected .eext archive not created: {eext_path}"
     with zipfile.ZipFile(eext_path, "r") as zf:
+        assert zf.testzip() is None
         names = set(zf.namelist())
         assert {"extension.json", "dist/index.js"}.issubset(names)
         packed_manifest = json.loads(zf.read("extension.json").decode("utf-8"))
         assert packed_manifest == manifest
-        assert zf.read("dist/index.js") == DIST_ENTRY_PATH.read_bytes()
+        assert zf.read("dist/index.js") == DIST_ENTRY_PATH.read_bytes().replace(b"\r\n", b"\n")
+
+
+def _load_pack_module() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("jlceda_pack_eext", PACK_SCRIPT_PATH)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_pack_eext_is_deterministic_lf_normalized_and_crlf_checkout_safe(tmp_path: Path) -> None:
+    if not DIST_ENTRY_PATH.is_file():
+        pytest.skip("dist/index.js not built (run `npm run build`)")
+    pack_mod = _load_pack_module()
+
+    first = pack_mod.pack(EXT_DIR, tmp_path / "a" / "first.eext")
+    second = pack_mod.pack(EXT_DIR, tmp_path / "b" / "second.eext")
+    assert first.read_bytes() == second.read_bytes(), "pack_eext output must be reproducible"
+
+    with zipfile.ZipFile(first) as zf:
+        assert zf.namelist() == ["extension.json", "dist/index.js", "README.md"]
+        for info in zf.infolist():
+            assert info.date_time == (1980, 1, 1, 0, 0, 0)
+            assert info.external_attr >> 16 == 0o100644
+            assert info.create_system == 3
+            assert info.compress_type == zipfile.ZIP_DEFLATED
+            assert b"\r\n" not in zf.read(info)
+
+    # Simulate a Windows `core.autocrlf=true` checkout: identical archive bytes expected.
+    crlf_root = tmp_path / "crlf-ext"
+    (crlf_root / "dist").mkdir(parents=True)
+    for rel in ("extension.json", "dist/index.js", "README.md"):
+        text = (EXT_DIR / rel).read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        (crlf_root / rel).write_bytes(text)
+    crlf_out = pack_mod.pack(crlf_root, tmp_path / "c" / "crlf.eext")
+    assert crlf_out.read_bytes() == first.read_bytes()
+
+    # Default output path is unchanged: <ext_root>/<name>-<version>.eext
+    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert pack_mod.default_output_path(EXT_DIR) == (
+        EXT_DIR / f"{manifest['name']}-{manifest['version']}.eext"
+    )
+
+
+def test_packing_current_tree_reproduces_committed_eext_members(tmp_path: Path) -> None:
+    if not DIST_ENTRY_PATH.is_file():
+        pytest.skip("dist/index.js not built (run `npm run build`)")
+    pack_mod = _load_pack_module()
+    committed = pack_mod.default_output_path(EXT_DIR)
+    assert committed.is_file(), f"tracked .eext missing: {committed}"
+    fresh = pack_mod.pack(EXT_DIR, tmp_path / "fresh.eext")
+
+    with zipfile.ZipFile(committed) as old, zipfile.ZipFile(fresh) as new:
+        assert old.namelist() == new.namelist()
+        for name in new.namelist():
+            expected = old.read(name)
+            actual = new.read(name)
+            if name == "README.md":
+                # The committed README member carries a stray CRLF on its last line only.
+                expected = expected.replace(b"\r\n", b"\n")
+            assert actual == expected, f"{name} differs from the committed .eext member"
 
 
 def test_extension_bridge_http_keepalive_desync_regression() -> None:

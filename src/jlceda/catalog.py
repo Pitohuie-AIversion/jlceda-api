@@ -90,6 +90,16 @@ INTERFACE_CATALOG: list[CatalogEntry] = [
         module_path='jlceda.eda',
     ),
     CatalogEntry(
+        interface_id='eda.EdaAPI.export_schematic_viewer',
+        domain='eda',
+        class_name='EdaAPI',
+        method_name='export_schematic_viewer',
+        parameters=['options', 'output_path'],
+        signature='(self, options: SchematicViewerOptions | None = None, output_path: Path | str | None = None) -> tuple[str, SchematicViewerSummary]',
+        summary='Export all schematic pages of the open project (or the active sheet) to an interactive HTML5 2D viewer.',
+        module_path='jlceda.eda',
+    ),
+    CatalogEntry(
         interface_id='eda.EdaAPI.fetch_lcsc_footprint',
         domain='eda',
         class_name='EdaAPI',
@@ -1497,6 +1507,16 @@ INTERFACE_CATALOG: list[CatalogEntry] = [
         parameters=['documents', 'lib_registry', 'output_path'],
         signature='(self, documents: SCH_Document | Sequence[SCH_Document], lib_registry: LIB_LibrariesList | None = None, output_path: Path | str | None = None) -> str',
         summary='Export grouped schematic BOM as a UTF-8 CSV string (and optionally write to file).',
+        module_path='jlceda.sch.manufacture',
+    ),
+    CatalogEntry(
+        interface_id='sch.SCH_ManufactureData.export_html_viewer',
+        domain='sch',
+        class_name='SCH_ManufactureData',
+        method_name='export_html_viewer',
+        parameters=['documents', 'output_path', 'options', 'lib_registry', 'project_name'],
+        signature='(self, documents: SCH_Document | Sequence[SCH_Document] | Mapping[str, SCH_Document], output_path: Path | str | None = None, options: SchematicViewerOptions | None = None, lib_registry: LIB_LibrariesList | None = None, project_name: str | None = None) -> tuple[str, SchematicViewerSummary]',
+        summary='Export schematic pages to a self-contained interactive HTML5 2D viewer.',
         module_path='jlceda.sch.manufacture',
     ),
     CatalogEntry(

@@ -1,8 +1,8 @@
 # 嘉立创EDA (`jlceda`) Core Design Interface Catalog
 
-Total declared interfaces: **215**
+Total declared interfaces: **217**
 
-## Unified Facade (`eda`) (15 interfaces)
+## Unified Facade (`eda`) (16 interfaces)
 
 | Interface ID | Class | Method | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -12,6 +12,7 @@ Total declared interfaces: **215**
 | `eda.EdaAPI.catalog` | `EdaAPI` | `catalog` | `(self, domain: str \| None = None) -> list[CatalogEntry]` | Return interface catalog entries, optionally filtered by domain. |
 | `eda.EdaAPI.export_board_step` | `EdaAPI` | `export_board_step` | `(self, options: StepExportOptions \| None = None) -> tuple[str, StepExportReport]` | Export the active PCB document to ISO-10303-21 STEP AP214 3D geometry. |
 | `eda.EdaAPI.export_board_viewer` | `EdaAPI` | `export_board_viewer` | `(self, options: BoardViewerOptions \| None = None) -> tuple[str, BoardViewerSummary]` | Export the active PCB document to a self-contained interactive HTML5 2D viewer. |
+| `eda.EdaAPI.export_schematic_viewer` | `EdaAPI` | `export_schematic_viewer` | `(self, options: SchematicViewerOptions \| None = None, output_path: Path \| str \| None = None) -> tuple[str, SchematicViewerSummary]` | Export all schematic pages of the open project (or the active sheet) to an interactive HTML5 2D viewer. |
 | `eda.EdaAPI.fetch_lcsc_footprint` | `EdaAPI` | `fetch_lcsc_footprint` | `(self, lcsc_part: str, online_client: LcscOnlineClient \| None = None) -> LIB_Footprint` | Fetch only the PCB footprint for an online LCSC part code. |
 | `eda.EdaAPI.fetch_lcsc_part` | `EdaAPI` | `fetch_lcsc_part` | `(self, lcsc_part: str, include_pricing: bool = True, online_client: LcscOnlineClient \| None = None) -> LcscComponentBundle` | Fetch an online LCSC component bundle (symbol, optional footprint, device, and quote). |
 | `eda.EdaAPI.import_lcsc_part` | `EdaAPI` | `import_lcsc_part` | `(self, lcsc_part: str, overwrite: bool = False, include_pricing: bool = True, online_client: LcscOnlineClient \| None = None) -> LcscComponentBundle` | Fetch an online LCSC part and import its symbol, footprint, and device into lib_LibrariesList. |
@@ -147,7 +148,7 @@ Total declared interfaces: **215**
 | `lib.LcscPricingClient.quote_bom` | `LcscPricingClient` | `quote_bom` | `(self, bom_rows: Sequence[dict[str, Any]], *, boards_qty: int = 10) -> BomQuoteReport` | Price a grouped schematic or PCB BOM for boards_qty assembled boards. |
 | `lib.LcscPricingClient.unit_price_for_qty` | `LcscPricingClient` | `unit_price_for_qty` | `(self, quote: LcscPartQuote, qty: int) -> float` | Select the applicable volume-discounted unit price for qty pieces. |
 
-## Schematic Domain (`sch`) (34 interfaces)
+## Schematic Domain (`sch`) (35 interfaces)
 
 | Interface ID | Class | Method | Signature | Summary |
 | :--- | :--- | :--- | :--- | :--- |
@@ -173,6 +174,7 @@ Total declared interfaces: **215**
 | `sch.SCH_Document.place_device` | `SCH_Document` | `place_device` | `(self, device: LIB_Device, symbol: LIB_Symbol, designator: str, x: float, y: float, rotation: float = 0.0, mirrored: bool = False, value: str \| None = None, attributes: dict[str, Any] \| None = None) -> SCH_PrimitiveComponent` | Instantiate a library device and symbol onto this schematic sheet. |
 | `sch.SCH_Document.to_dict` | `SCH_Document` | `to_dict` | `(self) -> dict[str, Any]` | Serialize the schematic document and all primitives to a JSON-compatible dictionary. |
 | `sch.SCH_ManufactureData.export_bom_csv` | `SCH_ManufactureData` | `export_bom_csv` | `(self, documents: SCH_Document \| Sequence[SCH_Document], lib_registry: LIB_LibrariesList \| None = None, output_path: Path \| str \| None = None) -> str` | Export grouped schematic BOM as a UTF-8 CSV string (and optionally write to file). |
+| `sch.SCH_ManufactureData.export_html_viewer` | `SCH_ManufactureData` | `export_html_viewer` | `(self, documents: SCH_Document \| Sequence[SCH_Document] \| Mapping[str, SCH_Document], output_path: Path \| str \| None = None, options: SchematicViewerOptions \| None = None, lib_registry: LIB_LibrariesList \| None = None, project_name: str \| None = None) -> tuple[str, SchematicViewerSummary]` | Export schematic pages to a self-contained interactive HTML5 2D viewer. |
 | `sch.SCH_ManufactureData.export_netlist` | `SCH_ManufactureData` | `export_netlist` | `(self, documents: SCH_Document \| Sequence[SCH_Document], lib_registry: LIB_LibrariesList \| None = None, fmt: str = 'json') -> str` | Extract and serialize the schematic netlist in 'json' or 'spice' format. |
 | `sch.SCH_ManufactureData.extract_bom` | `SCH_ManufactureData` | `extract_bom` | `(self, documents: SCH_Document \| Sequence[SCH_Document], lib_registry: LIB_LibrariesList \| None = None) -> list[dict[str, Any]]` | Extract grouped BOM rows across schematic sheets, excluding virtual and BOM-excluded parts. |
 | `sch.SCH_Netlist.extract` | `SCH_Netlist` | `extract` | `(self, documents: SCH_Document \| Sequence[SCH_Document], lib_registry: LIB_LibrariesList \| None = None, schematic_name: str = 'Schematic') -> NetlistData` | Extract electrical nets, components, and naming conflicts across schematic sheets. |

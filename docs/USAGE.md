@@ -76,6 +76,8 @@ jlceda export-step led_board.epro --out board.step
 jlceda export-step led_board.epro --detail detailed --out board_detailed.step
 jlceda view led_board.epro --out board_viewer.html
 jlceda view led_board.epro --board MainPCB --fab-tier precision --out board_viewer.html --overwrite --json
+jlceda view-sch led_board.epro --out sch_viewer.html
+jlceda view-sch led_board.epro --page Page1 --no-erc --out sch_viewer.html --overwrite --json
 jlceda quote-bom led_board.epro --qty 10 --out quote.csv
 jlceda quote-bom led_board.epro --qty 10 --offline --out quote_offline.csv
 jlceda search-lcsc "AMS1117-3.3" --limit 5
@@ -94,6 +96,11 @@ jlceda import-part C6186 led_board.epro --out led_with_c6186.epro
   - `--fab-tier`：`standard` 或 `precision`（控制 DFM 复核工艺等级），配合 `--thickness`（默认 `1.6` mm）与 `--solder-mask-expansion`。
   - `--drc/--no-drc`、`--dfm/--no-dfm`、`--clipped-pours/--no-clipped-pours`、`--islands/--no-islands`、`--ratsnest/--no-ratsnest`：按需开关规则检查叠加层、真实铺铜裁剪及飞线。
   - `--json`：以 JSON 格式输出 `BoardViewerSummary` 摘要。
+- **二维交互式原理图查看器（HTML5）**。`jlceda view-sch` 将工程内所有原理图页导出为零外部依赖、可离线在浏览器打开的单文件 HTML5 查看器：多页标签、缩放/平移/适应图纸（`F`）、2.54 mm（100 mil）网格开关（`G`）、导线/总线/引脚号与名称/网络标签/ERC 标记叠加层开关；点击器件显示位号、值、器件、封装、LCSC 料号、MPN 与引脚-网络表，点击导线或网络标签高亮整条网络（跨页网络提供页面跳转徽标）；顶部搜索框可按位号、值、LCSC 料号和网络名过滤；右侧 ERC 面板列出 ERC001-ERC008 问题，点击后自动切页并缩放到对应坐标。常用选项：
+  - `--out` / `-o`：目标 `.html` / `.htm` 文件路径；`--overwrite` 允许覆盖已有文件。
+  - `--page` / `-p`：首个显示的页（UUID 或页名）；`--title` 自定义页面标题。
+  - `--erc/--no-erc`、`--net-labels/--no-net-labels`、`--pin-numbers/--no-pin-numbers`、`--grid/--no-grid`：控制 ERC 叠加层与初始显示项。
+  - `--json`：以 JSON 格式输出 `SchematicViewerSummary` 摘要。
 - **估价**。`--qty 10` 表示组装十块板。`quote-bom` 默认启用立创商城实时报价与库存查询（`--online`），离线或网络不可达时回退内置目录；使用 `--offline` 强制仅用离线目录，使用 `--strict-online` 禁用离线回退。留意 `Unpriced` 中未计价的条目，下单前请核实当前库存与实际价格。
 - **在线元件与封装拉取**。`search-lcsc`、`fetch-part`、`fetch-footprint` 和 `import-part` 支持直接按立创料号检索和获取真实符号/封装并导入 `.epro` / `.epro2` 工程（原地更新需要 `--overwrite`；`.eprj2` / `.eprj3` 需配合 `--out` 另存）。
 
@@ -120,6 +127,15 @@ html_text, summary = api.export_board_viewer(options=opts)
 
 # 方式二：直接调用 jlceda.pcb.viewer 模块
 html_text2, summary2 = export_board_viewer(api.pcb_Document, options=opts, lib_registry=api.lib_LibrariesList)
+
+# 原理图查看器：导出工程内全部页（输出文件已存在时会被原子替换）
+from jlceda.sch.viewer import SchematicViewerOptions
+
+sch_html, sch_summary = api.export_schematic_viewer(
+    options=SchematicViewerOptions(title="LED_Board 原理图"),
+    output_path=Path("sch_viewer.html"),
+)
+print(sch_summary.page_count, sch_summary.net_count, sch_summary.erc_passed)
 ```
 
 | 模块 | 入口与用途 |

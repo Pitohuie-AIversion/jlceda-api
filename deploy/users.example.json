@@ -10,7 +10,7 @@
       "expires_at": "2027-12-31T23:59:59Z",
       "revoked": false,
       "rate_limit_rpm": 60,
-      "description": "Placeholder entry — replace token_sha256 using jlceda mcp --init-users or hash_api_token()"
+      "description": "Placeholder entry - replace token_sha256 using jlceda mcp --init-users or hash_api_token()"
     },
     {
       "user_id": "viewer",

@@ -6,9 +6,9 @@
 
 1. **Windows x64 便携版**用户完整解压 `jlceda-0.1.6-windows-x64.zip`，双击 `MCP-Config.cmd`，无需安装 Python。**Python 版**用户按下方步骤安装后运行 `jlceda mcp --print-config`。
 2. 将生成的 `jlceda` 配置合并到 AI 客户端的本地 stdio 服务列表，刷新或重启。已有的其他服务请保留。
-3. 对 AI 说「用 jlceda_verify_manifest 检查接口，再查 LED_0603 和 R_0603 的引脚」。看到 `215/215` 和器件引脚后，按[示例生成并检查 LED 板](docs/MCP_AI_GUIDE.md#3-生成第一块板)。
+3. 对 AI 说「用 jlceda_verify_manifest 检查接口，再查 LED_0603 和 R_0603 的引脚」。看到 `217/217` 和器件引脚后，按[示例生成并检查 LED 板](docs/MCP_AI_GUIDE.md#3-生成第一块板)。
 
-[AI / MCP 指南](docs/MCP_AI_GUIDE.md)与 [AI Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md)包含 Antigravity、Codex、Cursor、Claude Desktop、Cherry Studio、VS Code（stdio）以及 Dify、Coze、n8n、OpenAI/Claude SDK、LangGraph（`jlceda mcp --http` Streamable HTTP + Bearer 鉴权）的完整接入配方与通用 System Prompt。MCP 提供 **20 个工作流工具和 2 个只读资源**（支持通过 `jlceda_fetch_lcsc_part` 在线拉取立创商城器件或通过 `jlceda_define_part` 与 **25 个 IPC-7351 封装模板**定义自定义器件，或使用内置 **20 个标准器件**），SDK 的 **215 项接口**可通过工具查询。MCP 默认保留已有输出文件。
+[AI / MCP 指南](docs/MCP_AI_GUIDE.md)与 [AI Agent 接入与提示词指南](docs/AGENT_ONBOARDING.md)包含 Antigravity、Codex、Cursor、Claude Desktop、Cherry Studio、VS Code（stdio）以及 Dify、Coze、n8n、OpenAI/Claude SDK、LangGraph（`jlceda mcp --http` Streamable HTTP + Bearer 鉴权）的完整接入配方与通用 System Prompt。MCP 提供 **21 个工作流工具和 2 个只读资源**（支持通过 `jlceda_fetch_lcsc_part` 在线拉取立创商城器件或通过 `jlceda_define_part` 与 **25 个 IPC-7351 封装模板**定义自定义器件，或使用内置 **20 个标准器件**），SDK 的 **217 项接口**可通过工具查询。MCP 默认保留已有输出文件。
 
 ## 使用入口
 
@@ -81,7 +81,7 @@ Write-Output $demo
 | 等长与差分 | MCP `jlceda_length_tuning` 或 [Python 接口](docs/USAGE.md#自动布线拼板与成本估算)可测长、检查偏差和差分间距、用蛇形走线补长 |
 | 拼板 | `jlceda panelize` 支持 V 割、邮票孔、工艺边、定位孔及 Mark 点 |
 | 三维预览 | `jlceda export-step` 导出 STEP AP214，支持 `--detail standard`（兼容单实体轮廓）与 `--detail detailed`（多实体精细封装外形、弯脚/插针穿板伸出、开槽/钻孔与 AP214 表面着色） |
-| 二维交互预览 | `jlceda view` 导出零依赖离线 HTML5 2D 交互式 PCB 查看器，支持多层可见性与透明度控制、布尔裁剪铺铜（含散热焊盘与死铜孤岛）、矢量丝印、网络高亮、DRC/DFM 问题点击定位及两点测距 |
+| 二维交互预览 | `jlceda view` 导出零依赖离线 HTML5 2D 交互式 PCB 查看器，支持多层可见性与透明度控制、布尔裁剪铺铜（含散热焊盘与死铜孤岛）、矢量丝印、网络高亮、DRC/DFM 问题点击定位及两点测距；`jlceda view-sch` 导出多页原理图查看器，支持器件/引脚网络表检视、跨页网络高亮与跳转、位号/值/LCSC 料号/网络搜索及 ERC 问题点击定位 |
 | 在线器件与物料估价 | `jlceda search-lcsc` / `fetch-part` / `fetch-footprint` / `import-part` 从立创商城 / EasyEDA 在线搜索并导入符号、封装与器件；`jlceda quote-bom` 默认启用在线 LCSC 实时阶梯价与库存查询（支持 `--offline` 与 `--strict-online`，离线内置 22 个料号，Python 可自行提供 `fetcher`）。以采购时的报价和库存为准 |
 | 制造资料与打样复核 | `jlceda export-mfg` 输出 Gerber、Excellon、BOM、CPL 和网表报告，`jlceda verify-mfg`（含 `--deep` 模式）与 `jlceda review-mfg` 提供打样级复杂板 DFM 与 Gerber/Excellon 深度几何检查（`DFM101`–`DFM114` / `DFM201`–`DFM210`），支持工艺能力分级与 Markdown/JSON 复核报告导出 |
 

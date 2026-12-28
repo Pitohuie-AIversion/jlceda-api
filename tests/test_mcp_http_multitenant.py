@@ -169,6 +169,7 @@ def test_required_scope_dynamic_rules() -> None:
     assert required_scope_for_tool("jlceda_export_and_verify_mfg", {"verify_only": False}) == "mfg"
     assert required_scope_for_tool("jlceda_export_step", {}) == "mfg"
     assert required_scope_for_tool("jlceda_export_viewer", {}) == "mfg"
+    assert required_scope_for_tool("jlceda_export_sch_viewer", {}) == "mfg"
     assert required_scope_for_tool("jlceda_live_desktop", {"action": "ping"}) == "live"
 
 
@@ -264,6 +265,7 @@ def test_multitenant_rbac_session_isolation_sandbox_and_audit_redaction(tmp_path
         assert "jlceda_live_desktop" not in bob_tools
         assert "jlceda_export_step" not in bob_tools
         assert "jlceda_export_viewer" not in bob_tools
+        assert "jlceda_export_sch_viewer" not in bob_tools
 
         st_lt_a, _, lt_a = _call_mcp(
             srv.mcp_url, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}, token=alice_tok
@@ -274,6 +276,7 @@ def test_multitenant_rbac_session_isolation_sandbox_and_audit_redaction(tmp_path
         assert "jlceda_define_part" in alice_tools
         assert "jlceda_live_desktop" not in alice_tools
         assert "jlceda_export_viewer" not in alice_tools
+        assert "jlceda_export_sch_viewer" not in alice_tools
 
         # Bob cannot call design or mfg tools -> 403
         st_forbid, _, err_forbid = _call_mcp(
@@ -462,6 +465,7 @@ def test_mfg_scoped_user_can_export_viewer_within_workspace_sandbox(tmp_path: Pa
         assert st_lt == 200
         carol_tools = {t["name"] for t in lt["result"]["tools"]}
         assert "jlceda_export_viewer" in carol_tools
+        assert "jlceda_export_sch_viewer" in carol_tools
 
         st_cr, _, cr = _call_mcp(
             srv.mcp_url,

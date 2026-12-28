@@ -1377,7 +1377,7 @@ var edaEsbuildExportName = (() => {
   }
 
   // src/controller.ts
-  var EXTENSION_VERSION = "0.1.6";
+  var EXTENSION_VERSION = "0.1.7";
   function computeBackoffMs(attempt, options = {}) {
     const baseDelayMs = options.baseDelayMs ?? 1e3;
     const maxDelayMs = options.maxDelayMs ?? 3e4;
